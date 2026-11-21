@@ -2147,14 +2147,14 @@ namespace nvsmp
 
 		for (auto& a : actors)
 			scanActor(std::get<1>(a), std::get<2>(a));
-		// The player's first-person model: the weapon it holds gets physics of its own (a charm), on that model. Only what
-		// hangs on its Weapon node: the model also holds the worn items again, which are not seen in first person.
-		if (m_firstPersonRoot)
-			if (RE::NiAVObject* weapon = FindOutside(m_firstPersonRoot, nullptr, "Weapon")) {
-				m_scanRef = player;
-				scan(m_firstPersonRoot, weapon, 0);
-				m_scanRef = nullptr;
-			}
+		// The player's first-person model: the weapon it holds (a charm) and the worn items it holds again get physics of their
+		// own, on that model. The arms of a worn item are seen there: left unbuilt, its SMP bone slots stay on nodes the game
+		// dropped and the sleeves were drawn pulled to a point (2026-11-21 user report, reproduced with an arm test mod).
+		if (m_firstPersonRoot) {
+			m_scanRef = player;
+			scan(m_firstPersonRoot, m_firstPersonRoot, 0);
+			m_scanRef = nullptr;
+		}
 		if (!m_raceMenu) scanWorldObjects(playerPos);
 		if (!m_raceMenu && !g_menuSkins.empty()) {   // the menu closed: the hair that remains got its skin back in the scan; the rest went
 			logger::info("[SMP] race menu closed: {} hair skin(s) left with copies the menu threw away", g_menuSkins.size());

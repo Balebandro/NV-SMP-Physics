@@ -386,6 +386,9 @@ struct Item
 	scene::Item reference;
 	std::vector<ShapeRig> referenceShapes;
 	std::string referencePath;
+	// --part: more NIFs on the same skeleton (hands, a weapon on its Weapon node), posed as the item and drawn solid
+	struct Part { scene::Item item; std::vector<ShapeRig> shapes; };
+	std::vector<Part> parts;
 } gItem;
 
 static std::unordered_map<std::string, IDirect3DTexture9*> gTextureCache;
@@ -1188,6 +1191,33 @@ static void ApplyPose(float dt)
 		gOps.clear();
 		UpdateWorld(gItem.reference.skeleton.actor, RE::NiTransform());
 	}
+	for (auto& part : gItem.parts) {   // --part: likewise
+		if (!part.item.skeleton.actor) continue;
+		for (auto& [name, node] : part.item.skeleton.bones)
+			if (auto* src = Bone(name.c_str())) node->local = src->local;
+		part.item.skeleton.actor->local = actor->local;
+		gOps.clear();
+		UpdateWorld(part.item.skeleton.actor, RE::NiTransform());
+	}
+}
+
+static void LoadPart(const std::string& path)
+{
+	if (path.empty() || !gItem.loaded) return;
+	Item::Part part;
+	try {
+		part.item = scene::Load(path, gItem.skeletonPath);
+	} catch (const std::exception& e) {
+		AddLog(4, "cannot read the part " + path + ": " + e.what());
+		return;
+	}
+	for (auto& info : part.item.shapes) {
+		ShapeRig d;
+		PrepareShape(d, info, false);
+		part.shapes.push_back(std::move(d));
+	}
+	gItem.parts.push_back(std::move(part));
+	AddLog(2, "part: " + path + (gItem.parts.back().item.weapon ? " (on the Weapon node)" : ""));
 }
 
 // --- loading ----------------------------------------------------------------------------------------------
@@ -1230,7 +1260,9 @@ static void LoadItem(const std::string& path)
 		next.nifPath = path;
 		next.nifTime = TimeOf(path);
 		next.roots = datafiles::Discover(path, gSources);
-		next.skeletonPath = datafiles::Resolve(next.roots, "meshes\\characters\\_male\\skeleton.nif");
+		// A creature's skeleton sits next to its meshes; anything else is on the human one.
+		const fs::path ownSkeleton = fs::path(path).parent_path() / "skeleton.nif";
+		next.skeletonPath = fs::exists(ownSkeleton) ? ownSkeleton.string() : datafiles::Resolve(next.roots, "meshes\\characters\\_male\\skeleton.nif");
 		try {
 			next.scene = scene::Load(path, next.skeletonPath);
 		} catch (const std::exception& e) {
@@ -1632,6 +1664,7 @@ static void DrawScene(const M4& viewProj, const M4& view, const M4& proj)
 	gDev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR);
 	gDev->SetSamplerState(0, D3DSAMP_MAXANISOTROPY, 8);
 	DrawShapes(gItem.shapes, false);
+	for (auto& part : gItem.parts) DrawShapes(part.shapes, false);
 	if (gD.referenceOn && !gItem.referenceShapes.empty()) DrawShapes(gItem.referenceShapes, true);
 
 	// The skeleton, through everything: used bones bright, the selected one yellow.
@@ -2240,8 +2273,10 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int)
 	}
 	LocalFree(argv);
 	std::string start, kfArg, shot, boneArg;
+	std::vector<std::string> partArgs;
 	int shotFrames = 30;
 	bool shotUi = false;
+	float distArg = 0, timeArg = -1;   // --dist: overrides the framing's distance; --time f: the clip held at f (0..1) of its length, in place
 	for (size_t i = 0; i < args.size(); i++) {
 		const std::string& a = args[i];
 		auto next = [&]() { return i + 1 < args.size() ? args[++i] : std::string(); };
@@ -2256,15 +2291,20 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int)
 		else if (a == "--frames") shotFrames = std::max(1, atoi(next().c_str()));
 		else if (a == "--yaw") gCam.yaw = (float)atof(next().c_str()) * 3.14159f / 180.0f;
 		else if (a == "--pitch") gCam.pitch = (float)atof(next().c_str()) * 3.14159f / 180.0f;
-		else if (a == "--dist") gCam.dist = (float)atof(next().c_str());
+		else if (a == "--dist") distArg = (float)atof(next().c_str());
+		else if (a == "--time") timeArg = (float)atof(next().c_str());
+		else if (a == "--part") partArgs.push_back(next());
 		else if (a.rfind("--", 0) != 0) start = a;
 	}
 	if (start.empty()) start = IniGet("LastFile");
 	if (!start.empty() && fs::exists(start)) LoadItem(start);
+	for (auto& p : partArgs) LoadPart(p);   // --part hands.nif / weapon.nif: on the same skeleton, posed with the item
 	if (!kfArg.empty() && gItem.loaded) PlayFile(kfArg);
 	if (!boneArg.empty()) gSel.bone = boneArg;
 	if (gItem.loaded) FrameSelection();
 	if (!boneArg.empty()) gCam.dist = std::max(gCam.dist, 120.0f);
+	if (distArg > 0) gCam.dist = distArg;
+	if (timeArg >= 0) gAnim.inPlace = true;
 
 	LARGE_INTEGER freq, last, now;
 	QueryPerformanceFrequency(&freq);
@@ -2323,6 +2363,12 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int)
 			gDev->EndScene();
 		} else ImGui::EndFrame();
 		frameNo++;
+		// --time: once the loop has started the clip, hold it at that point (the next frames pose it there).
+		if (timeArg >= 0 && gAnim.current.clip && !gAnim.paused) {
+			gAnim.current.time = gAnim.current.clip->start + std::clamp(timeArg, 0.0f, 1.0f) * (gAnim.current.clip->stop - gAnim.current.clip->start);
+			gAnim.blend = 1;
+			gAnim.paused = true;
+		}
 		if (gShotPending) {
 			gShotPending = false;
 			char name[64];
