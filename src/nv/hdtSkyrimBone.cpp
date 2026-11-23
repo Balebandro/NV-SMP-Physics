@@ -19,6 +19,10 @@ namespace hdt
 			++m_depth;
 	}
 
+	static constexpr float kMaxKinematicSpeed = 3000.0f;   // units a second (a fast melee swing is under 1500)
+	static constexpr float kMaxKinematicSpin = 40.0f;      // radians a second
+	static constexpr float kMaxBoneReach = 1000.0f;        // a simulated bone this far from its parent has blown up (see writeTransform)
+
 	void SkyrimBone::readTransform(float timeStep)
 	{
 		// An extra bone rides on its anchor: where it would be if it were the anchor's child.
@@ -35,7 +39,9 @@ namespace hdt
 		auto newScale = m_currentTransform.getScale();
 		auto current = m_rig.getWorldTransform();
 		auto isStaticOrKinematic = m_rig.isStaticOrKinematicObject();
-		auto scaleChanged = !btFuzzyZero(newScale - oldScale);
+		// A scale at or near 0 (a script, a limb shrunk away) is not taken: factor oldScale / newScale would be infinite and
+		// leave m_localToRig / m_rigToLocal at 0, then NaN when the scale came back. The offsets stay as they were.
+		auto scaleChanged = !btFuzzyZero(newScale - oldScale) && newScale > 1e-3f && oldScale > 1e-3f;
 
 		if (scaleChanged) {
 			auto factor = oldScale / newScale;
@@ -80,6 +86,10 @@ namespace hdt
 			}
 			btVector3 linVel, angVel;
 			btTransformUtil::calculateVelocity(current, dest, timeStep, linVel, angVel);
+			// Capped (2026-11-23): an animated bone that snaps (a ragdoll taking over a dying body, a pose popped in) would
+			// otherwise move at thousands of units a second for one step and fling the simulated bones tied to it.
+			if (linVel.length2() > kMaxKinematicSpeed * kMaxKinematicSpeed) linVel *= kMaxKinematicSpeed / linVel.length();
+			if (angVel.length2() > kMaxKinematicSpin * kMaxKinematicSpin) angVel *= kMaxKinematicSpin / angVel.length();
 			m_rig.setLinearVelocity(linVel);
 			m_rig.setAngularVelocity(angVel);
 			m_rig.setInterpolationLinearVelocity(linVel);
@@ -178,6 +188,12 @@ namespace hdt
 		bool finite = std::isfinite(o.x()) && std::isfinite(o.y()) && std::isfinite(o.z());
 		for (int r = 0; r < 3 && finite; ++r)
 			finite = std::isfinite(m[r].x()) && std::isfinite(m[r].y()) && std::isfinite(m[r].z());
+		// Finite but flung away (2026-11-23): a bone over kMaxBoneReach from its parent stretched the mesh across the map. Sent
+		// back to rest like a non-finite one.
+		if (finite && !m_rig.isStaticOrKinematicObject() && parent) {
+			const RE::NiPoint3 d = { o.x() - parent->world.translate.x, o.y() - parent->world.translate.y, o.z() - parent->world.translate.z };
+			finite = d.x * d.x + d.y * d.y + d.z * d.z <= kMaxBoneReach * kMaxBoneReach;
+		}
 		if (!finite) {
 			if (m_anchor) m_node->world = m_anchor->world * m_anchorToNode;
 			else if (m_node->parent) m_node->world = m_node->parent->world * m_node->local;

@@ -2204,9 +2204,10 @@ namespace nvsmp
 			if (it->second.system) {
 				float d = 0.0f;
 				int rank = 0;
+				bool dead = false;
 				for (size_t i = 0; i < actors.size(); ++i)
-					if (std::get<1>(actors[i]) == it->first.first) { d = std::get<0>(actors[i]); rank = (int)i; break; }
-				it->second.system->setCollisionLod(d > s.collisionDistance || rank >= std::max(1, s.maxActors));
+					if (std::get<1>(actors[i]) == it->first.first) { d = std::get<0>(actors[i]); rank = (int)i; dead = Game::IsDead(std::get<2>(actors[i])); break; }
+				it->second.system->setCollisionLod(d > s.collisionDistance || rank >= std::max(1, s.maxActors), dead);
 			}
 			if (std::find(roots.begin(), roots.end(), it->first.first) == roots.end())
 				roots.push_back(it->first.first);

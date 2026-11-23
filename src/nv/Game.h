@@ -41,6 +41,8 @@ namespace Game
 	inline void* Player() { return *(void**)kPlayer; }
 	inline float FrameTime() { return *(float*)kFrameAnimTime; }
 	inline int FrameCounter() { return *(int*)kFrameCounter; }
+	// Actor::IsDead(bool) 0x8844F0 (dying counts): its body is the ragdoll's from then on.
+	inline bool IsDead(void* actor) { return actor && ((bool(__thiscall*)(void*, bool))0x008844F0)(actor, false); }
 	inline bool InInterior()
 	{
 		void* tes = *(void**)kTES;

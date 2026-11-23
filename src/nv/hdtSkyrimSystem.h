@@ -75,7 +75,9 @@ namespace hdt
 		// next equip: the actor turned invisible). Not set (an item still worn: menu reset, settings): put back.
 		bool m_itemDetached = false;
 		// Its actor is past the collision distance: the bodies keep out of every collision pair (cheap far physics).
-		void setCollisionLod(bool off) { for (auto& m : m_meshes) m->m_lodNoCollide = off; }
+		// dead: the ground plane collides no more (a ragdoll lies or slides below the root's height, where the plane cut
+		// through the body and threw its cloth up).
+		void setCollisionLod(bool off, bool dead = false) { for (auto& m : m_meshes) m->m_lodNoCollide = off || (dead && m->m_name == "SMP Ground"); }
 		// New Vegas: a system on the player's first-person model (see the .cpp).
 		void setFirstPerson();
 
