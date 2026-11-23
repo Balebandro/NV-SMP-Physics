@@ -485,6 +485,9 @@ namespace scene
 		return w;
 	}
 
+	RE::NiNode* MakeNode(const std::string& name) { InitVtables(); return NewNode(name); }
+	void Attach(RE::NiNode* parent, RE::NiAVObject* child) { AddChild(parent, child); }
+
 	RE::NiMatrix3 RotX(float a)
 	{
 		RE::NiMatrix3 m;

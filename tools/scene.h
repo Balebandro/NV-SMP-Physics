@@ -59,6 +59,10 @@ namespace scene
 	RE::NiPoint3 SkinNormal(RE::NiGeometry* g, const nif::Vec3& n, int v, const Weights& weights);
 	Weights WeightsOf(RE::NiGeometry* g);
 
+	// For tests that change the scene as the game does (dismembertest): a new node, a child attached.
+	RE::NiNode* MakeNode(const std::string& name);
+	void Attach(RE::NiNode* parent, RE::NiAVObject* child);
+
 	RE::NiMatrix3 RotX(float a);
 	RE::NiMatrix3 RotY(float a);
 	RE::NiMatrix3 RotZ(float a);

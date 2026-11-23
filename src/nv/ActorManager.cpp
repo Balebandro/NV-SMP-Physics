@@ -101,7 +101,10 @@ namespace nvsmp
 		return nullptr;
 	}
 
-	static void PlaceDroppedBones(RE::NiAVObject* obj, RE::NiNode* actor, RE::NiAVObject* model, int depth = 0)
+	// byListedName (a severed limb, see scan): BipedAnim::AttachToSkeleton put every slot whose bone the limb lacks (an SMP bone,
+	// the pelvis) on the limb's root, so a slot on a live bone counts only when that bone has the name the shape's "SMP Bones"
+	// list gives the slot; the rest get the plugin's nodes of their listed names, at rest on the limb.
+	static void PlaceDroppedBones(RE::NiAVObject* obj, RE::NiNode* actor, RE::NiAVObject* model, bool byListedName = false, int depth = 0)
 	{
 		if (!obj || depth > 64)
 			return;
@@ -110,6 +113,18 @@ namespace nvsmp
 			if (!g->FindStringExtra("SMP Bones") || !skin || !skin->bones || !skin->skinData || !skin->skinData->boneData)
 				return;
 			const uint32_t n = skin->skinData->boneCount;
+			std::vector<std::string> listed;   // byListedName: each slot's bone name, from the list (in skin order)
+			if (byListedName) {
+				const std::string list = g->SmpBonesList();
+				for (size_t at = 0; at < list.size();) {
+					size_t end = list.find(';', at);
+					if (end == std::string::npos) end = list.size();
+					const std::string entry = list.substr(at, end - at);
+					if (!entry.empty()) listed.push_back(entry.substr(0, entry.find('|')));
+					at = end + 1;
+				}
+				if (listed.size() != n) listed.clear();   // a list that does not match the skin: names as the slots have them
+			}
 			std::vector<RE::NiAVObject*> nodes(n, nullptr), skeleton(n, nullptr);
 			int reference = -1;
 			bool liveReference = false;
@@ -117,11 +132,17 @@ namespace nvsmp
 				RE::NiAVObject* slot = ReadSlot(skin->bones, i);
 				if (!slot) continue;
 				char name[128];
-				const bool named = CopyName(slot, name, sizeof(name));
+				bool named = CopyName(slot, name, sizeof(name));
+				bool nameMatches = true;
+				if (!listed.empty() && !listed[i].empty()) {
+					nameMatches = named && _stricmp(name, listed[i].c_str()) == 0;
+					strncpy_s(name, listed[i].c_str(), _TRUNCATE);
+					named = true;
+				}
 				if (!g_waitSet.count(slot)) {
 					// A weapon keeps its own nodes in the scene (only skinned armor has them dropped): one still under the
 					// actor is placed by the game, as a skeleton bone is.
-					if (IsLiveBone(slot, actor, nullptr)) {
+					if (IsLiveBone(slot, actor, nullptr) && nameMatches) {
 						skeleton[i] = slot;   // the best reference, left as it is
 						if (!liveReference) { reference = (int)i; liveReference = true; }
 						continue;
@@ -151,7 +172,7 @@ namespace nvsmp
 		}
 		if (auto* node = obj->AsNode())
 			for (uint16_t i = 0; i < node->ChildEnd(); ++i)
-				PlaceDroppedBones(node->children[i], actor, model, depth + 1);
+				PlaceDroppedBones(node->children[i], actor, model, byListedName, depth + 1);
 	}
 
 	// The race menu's face with a race head's bones (see RaceHead): no physics there, and the slots of the head's own bones hold
@@ -1600,6 +1621,18 @@ namespace nvsmp
 	{
 		if (!obj || depth > 48)
 			return;
+		// A severed limb (2026-11-23 tester report: its cut edge stretched back to the body). Actor::DismemberLimb clones the limb's
+		// bones under a node "DismemberedLimbN <limb>" on the actor's root, and Actor::HideDismemberedLimb clones each item skinned to
+		// the limb beside them and rebinds its skin by name to those bones (BipedAnim::AttachToSkeleton 0x4ADE40): a slot whose bone
+		// the limb lacks (an SMP bone, the pelvis) goes to the limb's root, and its vertices were drawn off by that bone's offset
+		// from the root (up to 11 units at the cut edge on a body with SMP thigh bones; tools\dismembertest reproduces it). Each
+		// such slot gets a node of the plugin's of its listed name, held at its rest pose on the limb (PlaceDroppedBones, by listed
+		// name): no physics on a severed limb, its cloth rigid as modelled. Confirmed in game 2026-11-23.
+		if (obj != root && obj->parent == root && obj->m_name && !_strnicmp(obj->m_name, "DismemberedLimb", 15)) {
+			if (auto* limb = obj->AsNode())
+				PlaceDroppedBones(limb, limb, nullptr, true);
+			return;
+		}
 		// Not the actor's own root: an outfit the game attaches without a node of its own (its shapes straight under the root)
 		// has its NIF root's extra data copied onto the actor's root, the physics file with it, and left there after it is
 		// unequipped (2026-10-31 user: the White Glove attire's dress stayed on; logged: its item was the actor's root, for
