@@ -3197,6 +3197,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int)
 		else if (a == "--maker") maker::gM.open = true;
 		else if (a == "--recipe") recipe = next();
 		else if (a == "--maker-build") maker::gM.buildOnOpen = true;
+		else if (a == "--smooth-chains") maker::gM.smoothChains = atoi(next().c_str());
 		else if (a == "--add-bone-lists") addBoneLists = true;   // testing: the Add SMP Bones list button, pressed once
 		else if (a == "--gen-proxies") genProxies = true;   // testing: the Generate collision proxies button, pressed once
 		else if (a == "--proxy-shape") proxyShapes.push_back(next());   // testing: Generate proxies for the picked shapes

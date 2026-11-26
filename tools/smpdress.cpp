@@ -36,6 +36,8 @@
 //                     along it from where it is tied on), the painted vertices and their strength (a soft edge blends
 //                     into the shape's own weights), the bone it hangs from, links, stiffness and weight (each chain
 //                     gets its own templates from those two), and any points moved off the stroke
+//       --join          (after --painted) chains side by side (their paint touching, or within a link's length) are tied
+//                       together by the cloth's weft springs, so strips painted on one sheet move as one instead of tearing
 //   --collide "Shape" a shape of the same NIF everything above collides with (repeatable)
 //   --proxy cell      the colliders collide through low-poly stand-ins hidden in the NIF (vertices merged in cells of
 //                     this many units, about 2-4): far cheaper for the physics to skin and test than the render meshes.
@@ -175,6 +177,7 @@ struct Job {
 	std::vector<PaintChain> painted;   // --painted "Shape" file.smppaint: the shape's chains from the file
 	std::string groups;        // --groups "0,1|2|3" (--pieces): the pieces of each rigid body, top first
 	Vec3 up{ 0, 0, 1 };        // --up x y z (--pieces): which way is up in the shape's space
+	bool join = false;         // --join (after --painted): neighbouring painted chains tied together by weft springs
 	bool anchorAtSet = false;  // --anchor-at: the anchor node made for an unskinned shape, at anchorAt
 	Transform anchorAt;
 };
@@ -968,6 +971,27 @@ static JobResult runJob(File& f, AVObject& root, const Job& job, const std::stri
 		for (size_t c = 0; c < job.painted.size(); c++)
 			for (auto& [v, s] : job.painted[c].paint)
 				if (v >= 0 && v < (int)nv && s > strength[v]) { strength[v] = s; owner[v] = (int)c; }
+		// (2026-11-25 user: smoothing across a hard edge split the influence and opened holes) Every vertex at one spot (a seam's
+		// copies, a double-sided mesh's back) takes the paint of the one painted hardest, on its chain: they move as one.
+		// A painted one also takes that vertex's own weights for the part the paint leaves (the source's copies can differ).
+		std::vector<int> spotRep(nv);
+		std::iota(spotRep.begin(), spotRep.end(), 0);
+		{
+			std::map<std::tuple<int, int, int>, std::vector<int>> spots;
+			for (size_t v = 0; v < nv; v++)
+				spots[std::make_tuple((int)std::lround(pos[v].x * 100), (int)std::lround(pos[v].y * 100), (int)std::lround(pos[v].z * 100))].push_back((int)v);
+			int merged = 0;
+			for (auto& [k, g] : spots) {
+				if (g.size() < 2) continue;
+				int best = g[0];
+				for (int v : g) if (strength[v] > strength[best]) best = v;
+				for (int v : g) spotRep[v] = best;
+				for (int v : g) if (strength[v] != strength[best] || owner[v] != owner[best]) { strength[v] = strength[best]; owner[v] = owner[best]; ++merged; }
+			}
+			if (merged) printf("  %d vertices given the paint of the vertex they share a spot with (seams, double-sided backs)\n", merged);
+		}
+		struct Built { std::vector<std::string> names; std::vector<Vec3> at; float step; };
+		std::vector<Built> built;   // (--join) each chain's bones, their places and its link length
 		for (size_t c = 0; c < job.painted.size(); c++) {
 			const PaintChain& pc = job.painted[c];
 			std::vector<Vec3> line;
@@ -1033,6 +1057,7 @@ static JobResult runJob(File& f, AVObject& root, const Job& job, const std::stri
 			}
 			res.warp.push_back(names);
 			res.warpPaint.push_back(pc.global);
+			built.push_back({ names, at3, step });
 			int moved = 0;
 			for (size_t v = 0; v < nv; v++) {
 				if (owner[v] != (int)c) continue;
@@ -1042,12 +1067,12 @@ static JobResult runJob(File& f, AVObject& root, const Job& job, const std::stri
 				Weights out;
 				auto add = [&](int k, float w) {
 					if (w <= 0) return;
-					if (k == 0) { for (auto& i : orig[v]) out.push_back({ i.bone, i.w * w }); }
+					if (k == 0) { for (auto& i : orig[spotRep[v]]) out.push_back({ i.bone, i.w * w }); }
 					else out.push_back({ slots[k], w });
 				};
 				add(k0, (1 - fk) * s);
 				add(k0 + 1, fk * s);
-				for (auto& i : orig[v]) {
+				for (auto& i : orig[spotRep[v]]) {
 					bool merged = false;
 					for (auto& m : out) if (m.bone == i.bone) { m.w += i.w * (1 - s); merged = true; }
 					if (!merged && 1 - s > 0) out.push_back({ i.bone, i.w * (1 - s) });
@@ -1058,6 +1083,35 @@ static JobResult runJob(File& f, AVObject& root, const Job& job, const std::stri
 			}
 			printf("  painted chain %zu: hangs from %s, %d links of %.1f units, %d vertices (stiffness %.2f, weight %.2f)\n",
 				c, pc.anchor.c_str(), n, step, moved, pc.stiffness, pc.weight);
+		}
+		// --join (2026-11-25 user: strips painted on one sheet tore apart, each chain a rope of its own): chains side by side are
+		// tied together as the cloth grid's columns are, by weft springs between their links: link k of one to the link the same
+		// share along the other (not the anchors). Side by side: their painted vertices share a triangle edge, or a link of one is
+		// within a link's length of a link of the other.
+		if (job.join && built.size() > 1) {
+			std::set<std::pair<int, int>> pairs;
+			for (auto& t : gd.triangles)
+				for (int i = 0; i < 3; i++) {
+					const int va = t.v[i], vb = t.v[(i + 1) % 3];
+					const int a = va < (int)nv ? owner[va] : -1, b = vb < (int)nv ? owner[vb] : -1;
+					if (a >= 0 && b >= 0 && a != b) pairs.insert({ std::min(a, b), std::max(a, b) });
+				}
+			for (size_t a = 0; a < built.size(); a++)
+				for (size_t b = a + 1; b < built.size(); b++) {
+					float nearest = 1e30f;
+					for (size_t i = 1; i < built[a].at.size(); i++)
+						for (size_t j = 1; j < built[b].at.size(); j++) nearest = std::min(nearest, length(built[a].at[i] - built[b].at[j]));
+					if (nearest <= std::max(built[a].step, built[b].step)) pairs.insert({ (int)a, (int)b });
+				}
+			for (auto [a, b] : pairs) {
+				const int na = (int)built[a].names.size() - 1, nb = (int)built[b].names.size() - 1;
+				for (int k = 1; k <= na; k++) {
+					const int kb = std::clamp((int)std::lround((double)k * nb / na), 1, nb);
+					res.weft.push_back({ built[a].names[k], built[b].names[kb] });
+				}
+				printf("  painted chains %d and %d joined (%d weft links)\n", a, b, na);
+			}
+			if (pairs.empty()) printf("  --join: no painted chains lie side by side\n");
 		}
 	}
 	else {
@@ -1306,6 +1360,7 @@ int main(int argc, char** argv)
 		else if (a == "--axis") { need(2); cur().axisX = (float)atof(argv[++i]); cur().axisY = (float)atof(argv[++i]); }
 		else if (a == "--grid") { need(2); cur().cols = atoi(argv[++i]); cur().rows = atoi(argv[++i]); }
 		else if (a == "--links") { need(1); cur().links = atoi(argv[++i]); }
+		else if (a == "--join") cur().join = true;
 		else if (a == "--keep-top") { need(2); cur().keepTopA = (float)atof(argv[++i]); cur().keepTopB = (float)atof(argv[++i]); }
 		else if (a == "--radial") cur().radial = true;
 		else if (a == "--fixed-rows") { need(1); cur().fixedRows = atoi(argv[++i]); }

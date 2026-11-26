@@ -110,6 +110,7 @@ namespace maker
 		// cloth feel
 		float bend = 1, stiffness = 1, friction = 0.9f, mass = 0.02f, restitution = 0.2f, dampL = 0.6f, dampA = 0.8f;
 		bool weft = true;
+		bool joinChains = true;   // painted chains side by side tied together (smpdress --join)
 		// smpify
 		int coatCols = 11, coatRows = 5;
 		float coatTop = 66, coatAngle = 140;
@@ -125,6 +126,7 @@ namespace maker
 		std::string resultNif, recipeToSave, lastCommand, lastResult;
 		std::function<void()> afterSuccess;   // runs once the tool succeeded, before the result is opened
 		bool buildOnOpen = false;           // --maker-build (testing): build once the window has a source
+		int smoothChains = 0;               // --smooth-chains n: every chain smoothed n times (Smooth chain) before that build
 		// (2026-11-14 user: a rebuild lost the proxy and shape edits made on the output.) Edits made in the previewer on the
 		// build's output ("kind|arg|..."; RecordEdit), kept in the recipe and done again, in order, after every build.
 		std::vector<std::string> edits;
@@ -279,7 +281,7 @@ namespace maker
 		o << "proxy=" << gM.proxy << "\nproxycell=" << Num(gM.proxyCell) << "\n";
 		for (auto& b : gM.collideSkip) o << "collideskip=" << b << "\n";
 		o << "clothmargin=" << Num(gM.clothMargin) << "\nbodymargin=" << Num(gM.bodyMargin) << "\npenetration=" << Num(gM.penetration) << "\n";
-		o << "bend=" << Num(gM.bend) << "\nstiffness=" << Num(gM.stiffness) << "\nweft=" << gM.weft << "\nfriction=" << Num(gM.friction) << "\n";
+		o << "bend=" << Num(gM.bend) << "\nstiffness=" << Num(gM.stiffness) << "\nweft=" << gM.weft << "\njoinchains=" << gM.joinChains << "\nfriction=" << Num(gM.friction) << "\n";
 		o << "mass=" << Num(gM.mass) << "\nrestitution=" << Num(gM.restitution) << "\ndamping=" << Num(gM.dampL) << " " << Num(gM.dampA) << "\n";
 		o << "coatgrid=" << gM.coatCols << " " << gM.coatRows << "\ncoattop=" << Num(gM.coatTop) << "\ncoatangle=" << Num(gM.coatAngle) << "\n";
 		if (!gM.chains.empty()) o << "paint=" << OutXml() << ".smppaint\n";
@@ -348,6 +350,7 @@ namespace maker
 			else if (k == "bend") gM.bend = (float)atof(v.c_str());
 			else if (k == "stiffness") gM.stiffness = (float)atof(v.c_str());
 			else if (k == "weft") gM.weft = v == "1";
+			else if (k == "joinchains") gM.joinChains = v == "1";
 			else if (k == "friction") gM.friction = (float)atof(v.c_str());
 			else if (k == "mass") gM.mass = (float)atof(v.c_str());
 			else if (k == "restitution") gM.restitution = (float)atof(v.c_str());
@@ -523,6 +526,8 @@ namespace maker
 		if (replayNow && gItem.loaded) gM.valuesAfterBuild = true;
 	}
 
+	static int ShapeIndex(const std::string& name);
+	static void SyncTwins(PaintChain& c, const ShapeDraw& s);
 	static void BuildOutfit()
 	{
 		std::string nif = OutNif(), xml = OutXml();
@@ -556,8 +561,9 @@ namespace maker
 				std::string paintFile = xml + ".smppaint";
 				std::error_code ec;
 				fs::create_directories(fs::path(paintFile).parent_path(), ec);
+				for (auto& c : gM.chains) if (int si = ShapeIndex(c.shape); si >= 0) SyncTwins(c, gItem.shapes[si]);   // (paint from before: its seams merged)
 				std::ofstream(paintFile) << PaintText();
-				for (auto& s : paintedShapes) a.insert(a.end(), { "--painted", s, paintFile });
+				for (auto& s : paintedShapes) { a.insert(a.end(), { "--painted", s, paintFile }); if (gM.joinChains) a.push_back("--join"); }
 				jobs = true;
 			}
 			for (auto& s : gM.shapes) {
@@ -912,6 +918,24 @@ namespace maker
 		return out;
 	}
 
+	// The vertices at one spot in the NIF, for every spot with more than one (UV and normal seams split a vertex; a double-sided
+	// mesh repeats every vertex for its back): each group, first the vertex Neighbours names it by. Cached per shape.
+	static const std::vector<std::vector<int>>& Twins(const ShapeDraw& s)
+	{
+		static std::map<std::string, std::vector<std::vector<int>>> cache;
+		std::string key = (s.info.geometry->m_name ? s.info.geometry->m_name : "") + std::string("#") + std::to_string(s.verts.size());
+		auto it = cache.find(key);
+		if (it != cache.end()) return it->second;
+		auto* d = s.info.geometry->data;
+		std::map<std::tuple<int, int, int>, std::vector<int>> at;
+		for (int v = 0; v < (int)s.verts.size(); v++) {
+			RE::NiPoint3 p = d && d->vertices && v < d->vertexCount ? d->vertices[v] : RE::NiPoint3{ s.verts[v].px, s.verts[v].py, s.verts[v].pz };
+			at[std::make_tuple((int)std::lround(p.x * 100), (int)std::lround(p.y * 100), (int)std::lround(p.z * 100))].push_back(v);
+		}
+		auto& out = cache[key];
+		for (auto& [k, g] : at) if (g.size() > 1) out.push_back(g);
+		return out;
+	}
 	// Point k (not the tie-on) taken out of the chain, one link fewer: the others keep their places, as moved points
 	// (left to the stroke they would be spread out again).
 	static void DeletePoint(PaintChain& c, const ShapeDraw& s, int k)
@@ -990,6 +1014,16 @@ namespace maker
 	static bool Masked(const std::string& shape, int v) { auto it = gM.masks.find(shape); return it != gM.masks.end() && it->second.count(v); }
 	// Every paint edit goes through here: a masked vertex keeps what it has.
 	static void SetPaint(PaintChain& c, int v, float p) { if (Masked(c.shape, v)) return; if (p < 0.03f) c.paint.erase(v); else c.paint[v] = std::min(p, 1.0f); }
+	// (2026-11-25 user: smoothing across a hard edge split the influence and opened holes; the backs of a double-sided mesh
+	// lagged) Every vertex at one spot takes the same paint: the strongest of them. After every paint edit and before a build.
+	static void SyncTwins(PaintChain& c, const ShapeDraw& s)
+	{
+		for (auto& g : Twins(s)) {
+			float p = 0;
+			for (int v : g) p = std::max(p, PaintAt(c, v));
+			for (int v : g) if (PaintAt(c, v) != p) SetPaint(c, v, p);
+		}
+	}
 
 	// The mask brush: every vertex under it masked (or unmasked).
 	static void MaskBrush(const std::string& shape, const ShapeDraw& s, V3 at, bool unmask)
@@ -1030,18 +1064,31 @@ namespace maker
 	}
 
 	// Smoothing: each vertex moves toward its neighbours' average (unpainted ones count as 0), by `f` (0..1) each.
+	// Each spot once (its vertices one, as Neighbours joins them: the first of them stands for it, by the strongest pull any
+	// of them got), and every vertex at it given the same paint (a seam or a double-sided back no longer comes apart).
 	static void SmoothVertices(PaintChain& c, const ShapeDraw& s, const std::vector<std::pair<int, float>>& verts)
 	{
 		const auto& nb = Neighbours(s);
+		SyncTwins(c, s);
+		std::vector<int> rep(nb.size());
+		std::iota(rep.begin(), rep.end(), 0);
+		std::map<int, const std::vector<int>*> members;
+		for (auto& g : Twins(s)) { for (int v : g) rep[v] = g[0]; members[g[0]] = &g; }
+		std::map<int, float> pull;
+		for (auto& [v, f] : verts) if (v >= 0 && v < (int)nb.size()) pull[rep[v]] = std::max(pull[rep[v]], f);
 		std::vector<std::pair<int, float>> next;
-		for (auto& [v, f] : verts) {
-			if (v >= (int)nb.size() || nb[v].empty()) continue;
+		for (auto& [v, f] : pull) {
+			if (nb[v].empty()) continue;
 			float sum = 0;
 			for (int w : nb[v]) sum += PaintAt(c, w);
 			float p = PaintAt(c, v);
 			next.push_back({ v, p + (sum / nb[v].size() - p) * f });
 		}
-		for (auto& [v, p] : next) SetPaint(c, v, p);
+		for (auto& [v, p] : next) {
+			auto m = members.find(v);
+			if (m == members.end()) SetPaint(c, v, p);
+			else for (int u : *m->second) SetPaint(c, u, p);
+		}
 	}
 
 	// The smoothing brush: the vertices under it, by its falloff and strength.
@@ -1087,6 +1134,7 @@ namespace maker
 			float p = PaintAt(c, v);
 			SetPaint(c, v, grow ? p + (1 - p) * f : p * (1 - f));
 		}
+		SyncTwins(c, s);
 	}
 
 	// --weights-test (testing): on the first chain, smoothing three times, then growing and fading at point 2, each
@@ -1106,8 +1154,10 @@ namespace maker
 				total += p;
 				if (v < (int)nb.size()) for (int w : nb[v]) step = std::max(step, std::fabs(p - PaintAt(c, w)));
 			}
-			char b[160];
-			snprintf(b, sizeof b, "weights test, %s: %zu vertices, paint %.2f, largest neighbour step %.2f", what, c.paint.size(), total, step);
+			int split = 0;   // vertices at one spot (seams, double-sided backs) with different paint: 0 expected
+			for (auto& g : Twins(s)) for (int v : g) if (PaintAt(c, v) != PaintAt(c, g[0])) { ++split; break; }
+			char b[200];
+			snprintf(b, sizeof b, "weights test, %s: %zu vertices, paint %.2f, largest neighbour step %.2f, spots split %d", what, c.paint.size(), total, step, split);
 			AddLog(2, b);
 		};
 		report("painted");
@@ -1180,6 +1230,7 @@ namespace maker
 			} else
 				SetPaint(c, v, std::max(PaintAt(c, v), f));
 		}
+		SyncTwins(c, s);
 	}
 
 	// A point of the Move points group still there (its chain and point not deleted since).
@@ -1538,6 +1589,8 @@ namespace maker
 		Help("Below 1 the paint only partly follows the chain: a softer blend into the mesh's own weights.");
 
 		ImGui::SeparatorText("Chains");
+		ImGui::Checkbox("Join neighbouring chains", &gM.joinChains);
+		Help("Chains side by side (their paint touching, or their points within a link's length of each other) are tied together by soft springs, as the cloth's columns are: strips painted on one sheet (a poncho's front, a skirt) move as one instead of tearing apart. Turn it off for things that swing on their own close together (tassels, fringe).");
 		if (gM.chains.empty()) ImGui::TextDisabled("None yet: paint a stroke on the mesh.");
 		for (size_t i = 0; i < gM.chains.size(); i++) {
 			auto& c = gM.chains[i];
@@ -1769,7 +1822,15 @@ namespace maker
 	static void Window()
 	{
 		Pump();
-		if (gM.buildOnOpen && !gM.running && !gM.source.empty()) { gM.buildOnOpen = false; if (gM.mode == Repair) BuildRepair(); else BuildOutfit(); }
+		if (gM.buildOnOpen && !gM.running && !gM.source.empty() && (gM.smoothChains == 0 || gItem.loaded)) {
+			gM.buildOnOpen = false;
+			if (gM.smoothChains > 0 && !gM.chains.empty()) {
+				PushUndo();
+				for (auto& c : gM.chains) if (int si = ShapeIndex(c.shape); si >= 0) for (int i = 0; i < gM.smoothChains; i++) SmoothChain(c, gItem.shapes[si]);
+				AddLog(2, "every chain smoothed " + std::to_string(gM.smoothChains) + " time(s) before the build");
+				gM.smoothChains = 0;
+			}
+			if (gM.mode == Repair) BuildRepair(); else BuildOutfit(); }
 		if (!gM.open) return;
 		// A plain NIF opened in the view becomes the source (unless chains are painted on the current one).
 		if (gItem.loaded && gItem.nifPath != gM.source && !gM.running && (gM.source.empty() || (gM.chains.empty() && gItem.scene.physicsFile.empty()))) Capture();

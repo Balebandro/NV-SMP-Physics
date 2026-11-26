@@ -140,6 +140,7 @@ namespace nvsmp
 		// of the player in the loaded cells: looked for every kWorldObjectRescan frames, seen every frame while their 3D is
 		// in the scene. Each is an item on its own root.
 		static constexpr unsigned kWorldObjectRescan = 30;
+		static constexpr unsigned kScanEvery = 4;   // an actor with no physics item scanned every this many frames (see update)
 		static constexpr float kWorldObjectReach = 4096.0f;
 		struct WorldObject { RE::NiPointer<RE::NiNode> root; std::string file; };
 		std::vector<WorldObject> m_worldObjects;

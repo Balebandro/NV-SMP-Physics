@@ -2178,8 +2178,19 @@ namespace nvsmp
 		});
 		std::sort(actors.begin(), actors.end(), [](auto& a, auto& b) { return std::get<0>(a) < std::get<0>(b); });
 
-		for (auto& a : actors)
-			scanActor(std::get<1>(a), std::get<2>(a));
+		// An actor with no physics item is scanned every kScanEvery frames, a share of them each frame (2026-11-25 profile: the full
+		// scan was 0.13 ms a frame for 17 actors / 3300 nodes with nothing found); an item it puts on is found up to that many
+		// frames later. Every frame: the player, any actor with an item (its checks, see found), and all in the race menu.
+		{
+		std::unordered_set<void*> itemRoots;
+		for (auto& [key, item] : m_items) itemRoots.insert(key.first);
+		for (auto& a : actors) {
+			void* ref = std::get<2>(a);
+			if (!m_raceMenu && ref != player && !itemRoots.count(std::get<1>(a)) && ((((uintptr_t)ref >> 4) + m_frame) % kScanEvery) != 0)
+				continue;
+			scanActor(std::get<1>(a), ref);
+		}
+		}
 		// The player's first-person model: the weapon it holds (a charm) and the worn items it holds again get physics of their
 		// own, on that model. The arms of a worn item are seen there: left unbuilt, its SMP bone slots stay on nodes the game
 		// dropped and the sleeves were drawn pulled to a point (2026-11-21 user report, reproduced with an arm test mod).
