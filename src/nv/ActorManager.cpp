@@ -2156,7 +2156,7 @@ namespace nvsmp
 
 	// The process lists' actors with 3D (the player excluded), and their projectiles and explosions. High, middle-high and
 	// middle-low process every frame, as Game::ForEachProcessActor walks them; the low process as m_lowWith3D says (a share a
-	// frame, the ones with 3D every frame, all of it when the lists' layout changed). 2026-11-28 owner's game: about 8,200
+	// frame, the ones with 3D every frame, all of it when the lists' layout changed). 2026-11-28 a user's game (131 plugins): about 8,200
 	// actors a frame in the lists, nearly all low process without 3D.
 	void ActorManager::gatherActors(const RE::NiPoint3& playerPos, std::vector<std::tuple<float, RE::NiNode*, void*>>& actors,
 		std::vector<void*>& projectiles, std::vector<void*>& explosions)
@@ -2337,7 +2337,7 @@ namespace nvsmp
 
 		// Every frame: the player, any actor with an item (its checks, see found), and all in the race menu. An actor with no
 		// physics item only when its 3D's shape changed (a model put on or taken off, a weapon drawn, new 3D), else at least
-		// every kRescanFrames (staggered, at most kRescansPerFrame of those a frame): see ScanState. 2026-11-28 owner's profile:
+		// every kRescanFrames (staggered, at most kRescansPerFrame of those a frame): see ScanState. 2026-11-28 user profile (Vegas Shaders' performance probe):
 		// 0.7 ms a frame in Freeside, 1.9 ms on the Strip (64 NPCs in full AI), nearly all of it searching models with nothing
 		// to find.
 		{
