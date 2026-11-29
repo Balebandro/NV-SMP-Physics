@@ -2,6 +2,7 @@
 #include "Game.h"
 #include "Settings.h"
 #include "hdtSkyrimPhysicsWorld.h"
+#include "FrameProf.h"
 
 #include <algorithm>
 #include <unordered_set>
@@ -1621,6 +1622,7 @@ namespace nvsmp
 	{
 		if (!obj || depth > 48)
 			return;
+		NVSMP_FCOUNT(NodesVisited, 1);
 		// A severed limb (2026-11-23 tester report: its cut edge stretched back to the body). Actor::DismemberLimb clones the limb's
 		// bones under a node "DismemberedLimbN <limb>" on the actor's root, and Actor::HideDismemberedLimb clones each item skinned to
 		// the limb beside them and rebinds its skin by name to those bones (BipedAnim::AttachToSkeleton 0x4ADE40): a slot whose bone
@@ -1828,12 +1830,15 @@ namespace nvsmp
 	// scene (attached under a parent), and goes with it.
 	void ActorManager::scanWorldObjects(const RE::NiPoint3& playerPos)
 	{
+		NVSMP_FSTEP(WorldObjects);
 		if (m_frame >= m_worldObjectsAt) {
+			NVSMP_FSTEP(WorldRescan);
 			m_worldObjectsAt = m_frame + kWorldObjectRescan;
 			std::vector<WorldObject> objects;
 			const float reach2 = kWorldObjectReach * kWorldObjectReach;
 			Game::ForEachLoadedCell([&](void* cell) {
 				Game::ForEachReference(cell, [&](void* ref, uint8_t type) {
+					NVSMP_FCOUNT(WorldRefs, 1);
 					if (type == 0x3B || type == 0x3C) return;   // actors
 					RE::NiNode* root = Game::Get3D(ref);
 					if (!root || !root->parent || !root->extraDataCount) return;
@@ -2115,10 +2120,19 @@ namespace nvsmp
 	void ActorManager::update()
 	{
 		++m_frame;
+		NVSMP_FSTEP(ActorUpdate);
 		const auto& s = gSettings;
+		{
+		NVSMP_FSTEP(JointGaps);
 		for (auto& [key, item] : m_items)
 			if (item.system)
 				SampleJointGaps(item.system.get(), item.jointGapPhys, item.jointGapDrawn);
+		}
+		double fprofT = 0;
+		(void)fprofT;
+#ifdef NVSMP_FRAMEPROF
+		fprofT = fprof::Now();
+#endif
 
 		// The race menu: race hair lets go of everything it held (see m_raceMenu), and is placed each frame instead.
 		m_menuHair.clear();
@@ -2150,6 +2164,10 @@ namespace nvsmp
 			}
 		}
 
+#ifdef NVSMP_FRAMEPROF
+		fprof::gMs[fprof::RaceMenu] += fprof::Now() - fprofT;
+		fprofT = fprof::Now();
+#endif
 		// The player, then every actor with its 3D loaded, in any process level, nearest first. None is dropped for distance
 		// or count: the far ones run without collision (see the collision LOD below).
 		void* player = Game::Player();
@@ -2163,31 +2181,54 @@ namespace nvsmp
 			BindOwnNodeSkins(firstPerson);
 			m_firstPersonRoot = firstPerson;
 		}
+#ifdef NVSMP_FRAMEPROF
+		fprof::gMs[fprof::FirstPerson] += fprof::Now() - fprofT;
+		fprofT = fprof::Now();
+#endif
 		std::vector<std::tuple<float, RE::NiNode*, void*>> actors;
 		if (playerRoot)
 			actors.push_back({ 0.0f, playerRoot, player });
 		RE::NiPoint3 playerPos = playerRoot ? playerRoot->world.translate : RE::NiPoint3{};
 		// The process lists hold projectiles too (MobileObjects in the high process): kept apart (see pushByProjectiles).
 		std::vector<void*> projectiles, explosions;
+#ifdef NVSMP_FRAMEPROF
+		{
+			char* pl = (char*)Game::kProcessLists;
+			const uint16_t count = *(uint16_t*)(pl + 0x0E);
+			const uint32_t lowBegin = *(uint32_t*)(pl + 0x14 + 12), lowEnd = std::min<uint32_t>(*(uint32_t*)(pl + 0x24 + 12), count);
+			NVSMP_FCOUNT(ProcLow, lowEnd > lowBegin ? lowEnd - lowBegin : 0);
+		}
+#endif
 		Game::ForEachProcessActor([&](void* ref) {
+			NVSMP_FCOUNT(ProcEntries, 1);
 			if (Game::IsProjectile(ref)) { projectiles.push_back(ref); return; }
 			if (Game::IsExplosion(ref)) { explosions.push_back(ref); return; }
 			if (auto* root = Game::Get3D(ref)) {
 				actors.push_back({ (root->world.translate - playerPos).Length(), root, ref });
 			}
 		});
+#ifdef NVSMP_FRAMEPROF
+		fprof::gMs[fprof::ProcessWalk] += fprof::Now() - fprofT;
+		fprofT = fprof::Now();
+		NVSMP_FCOUNT(ProcWith3D, actors.size());
+#endif
 		std::sort(actors.begin(), actors.end(), [](auto& a, auto& b) { return std::get<0>(a) < std::get<0>(b); });
+#ifdef NVSMP_FRAMEPROF
+		fprof::gMs[fprof::Sort] += fprof::Now() - fprofT;
+#endif
 
 		// An actor with no physics item is scanned every kScanEvery frames, a share of them each frame (2026-11-25 profile: the full
 		// scan was 0.13 ms a frame for 17 actors / 3300 nodes with nothing found); an item it puts on is found up to that many
 		// frames later. Every frame: the player, any actor with an item (its checks, see found), and all in the race menu.
 		{
+		NVSMP_FSTEP(ActorScan);
 		std::unordered_set<void*> itemRoots;
 		for (auto& [key, item] : m_items) itemRoots.insert(key.first);
 		for (auto& a : actors) {
 			void* ref = std::get<2>(a);
 			if (!m_raceMenu && ref != player && !itemRoots.count(std::get<1>(a)) && ((((uintptr_t)ref >> 4) + m_frame) % kScanEvery) != 0)
 				continue;
+			NVSMP_FCOUNT(ActorsScanned, 1);
 			scanActor(std::get<1>(a), ref);
 		}
 		}
@@ -2195,6 +2236,7 @@ namespace nvsmp
 		// own, on that model. The arms of a worn item are seen there: left unbuilt, its SMP bone slots stay on nodes the game
 		// dropped and the sleeves were drawn pulled to a point (2026-11-21 user report, reproduced with an arm test mod).
 		if (m_firstPersonRoot) {
+			NVSMP_FSTEP(FirstPersonScan);
 			m_scanRef = player;
 			scan(m_firstPersonRoot, m_firstPersonRoot, 0);
 			m_scanRef = nullptr;
@@ -2231,6 +2273,10 @@ namespace nvsmp
 		// Items not seen this frame: unequipped, unloaded, or their actor left range.
 		int failed = 0;
 		std::vector<void*> roots;
+		NVSMP_FCOUNT(Items_, m_items.size());
+#ifdef NVSMP_FRAMEPROF
+		fprofT = fprof::Now();
+#endif
 		for (auto it = m_items.begin(); it != m_items.end();) {
 			if (it->second.frame != m_frame) {
 				if (it->second.system) {
@@ -2257,11 +2303,13 @@ namespace nvsmp
 				roots.push_back(it->first.first);
 			++it;
 		}
-		updateStandIns(actors);
-		pushByProjectiles(projectiles);
-		pushByExplosions(explosions);
-		grabBones(playerRoot);
-		playImpacts(playerPos);
+#ifdef NVSMP_FRAMEPROF
+		fprof::gMs[fprof::Items] += fprof::Now() - fprofT;
+#endif
+		{ NVSMP_FSTEP(StandIns); updateStandIns(actors); }
+		{ NVSMP_FSTEP(Pushes); pushByProjectiles(projectiles); pushByExplosions(explosions); }
+		{ NVSMP_FSTEP(Grab); grabBones(playerRoot); }
+		{ NVSMP_FSTEP(Impacts); playImpacts(playerPos); }
 		stats.actors = (int)roots.size();
 		stats.systems = (int)hdt::SkyrimPhysicsWorld::get()->systemCount();
 		stats.failed = failed;

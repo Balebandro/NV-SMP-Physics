@@ -2,15 +2,19 @@
 rem Builds NV SMP Physics: Bullet (once, into build\bullet.lib), then the plugin, build\NVSMPPhysics.dll.
 rem Needs the Visual Studio 2022 C++ build tools. "build.bat clean" rebuilds Bullet too.
 setlocal
-call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars32.bat" >nul || exit /b 1
+rem NVSMP_VCVARS: another vcvars32.bat (a portable Build Tools install); NVSMP_DEFS: extra compiler defines
+rem (e.g. /DNVSMP_FRAMEPROF for the per-step timers); NVSMP_OUT: another output folder.
+if not defined NVSMP_VCVARS set "NVSMP_VCVARS=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars32.bat"
+call "%NVSMP_VCVARS%" >nul || exit /b 1
 set ROOT=%~dp0
 set OUT=%ROOT%build
+if defined NVSMP_OUT set "OUT=%NVSMP_OUT%"
 if "%1"=="clean" rmdir /s /q "%OUT%"
 if not exist "%OUT%\obj" mkdir "%OUT%\obj"
 
 rem SSE in Bullet's API, as FSMP builds it: btVector3 and friends are 16-byte aligned __m128 values.
 rem /GL + /LTCG: whole-program optimization across Bullet, FSMP and the glue (about 8% faster, same results).
-set COMMON=/nologo /O2 /Oi /GL /arch:SSE2 /fp:fast /EHsc /MT /GS- /DNDEBUG /DWIN32 /D_WINDOWS /DBT_USE_SSE_IN_API /DNOMINMAX /DWIN32_LEAN_AND_MEAN
+set COMMON=/nologo /O2 /Oi /GL /arch:SSE2 /fp:fast /EHsc /MT /GS- /DNDEBUG /DWIN32 /D_WINDOWS /DBT_USE_SSE_IN_API /DNOMINMAX /DWIN32_LEAN_AND_MEAN %NVSMP_DEFS%
 set BULLET=%ROOT%extern\bullet
 set IMGUI=%ROOT%extern\imgui
 

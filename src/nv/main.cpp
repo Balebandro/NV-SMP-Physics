@@ -11,6 +11,7 @@
 #include "Settings.h"
 #include "hdtSkyrimPhysicsWorld.h"
 #include "hdtSkyrimBone.h"
+#include "FrameProf.h"
 
 #include <cstdarg>
 #include <cstdio>
@@ -174,14 +175,14 @@ namespace nvsmp
 		// The step started last frame on the physics thread (bAsyncStep): its bones are written before anything here
 		// changes the world. With it off, the whole update runs below, as it always did.
 		auto* world = hdt::SkyrimPhysicsWorld::get();
-		world->finishUpdate();
+		{ NVSMP_FSTEP(FinishUpdate); world->finishUpdate(); }
 		if (std::string fault = world->takeStepFailure(); !fault.empty()) {
 			LogLine(LogLevel::Error, "exception in the physics step (physics thread); NV SMP Physics is off for the rest of this session: " + fault);
 			gFailed = true;
 			return;
 		}
 
-		ActorManager::instance()->rebuildIfPending();
+		{ NVSMP_FSTEP(RebuildPending); ActorManager::instance()->rebuildIfPending(); }
 		if (Menu::ConsumeReset()) {
 			ActorManager::instance()->clear();
 		}
@@ -192,7 +193,7 @@ namespace nvsmp
 		}
 
 		ActorManager::instance()->update();
-		UpdateWind();
+		{ NVSMP_FSTEP(Wind); UpdateWind(); }
 
 		float dt = Game::FrameTime();
 		// 0 while paused: the bones keep their last simulated pose. The race menu pauses the game too, but shows the
@@ -230,10 +231,12 @@ namespace nvsmp
 		static int sinceReport = 0;
 		if (++sinceReport >= 120) {
 			sinceReport = 0;
+			NVSMP_FSTEP(Report);
 			logger::info("[stats] frame time {:.4f} s, {} system(s) in the world", dt, world->systemCount());
 			ActorManager::instance()->report();
 		}
 
+		NVSMP_FSTEP(BeginUpdate);
 		if (gSettings.asyncStep) {
 			// The bones as written above (last frame's step); this frame's step runs while the game draws.
 			ActorManager::instance()->skinOnCpu();   // race hair (also while paused: the bones hold)
@@ -296,14 +299,46 @@ namespace nvsmp
 		LogLine(LogLevel::Error, std::string("exception in the physics update; NV SMP Physics is off for the rest of this session: ") + gFailureWhere);
 	}
 
+#ifdef NVSMP_FRAMEPROF
+	// Every kReportFrames game frames: each step's average ms a frame (over the frames the update ran), the worst whole
+	// update, and the average counts, as one "[fprof]" block in the log.
+	static void FrameProfReport()
+	{
+		using namespace nvsmp::fprof;
+		if (++gFrames < kReportFrames) return;
+		LogLine(LogLevel::Info, std::format("[fprof] {} frames, worst update {:.3f} ms", gFrames, gMaxTotal));
+		for (int i = 0; i < StepCount; ++i)
+			LogLine(LogLevel::Info, std::format("[fprof] {:<34} {:7.4f} ms", kStepNames[i], gMs[i] / gFrames));
+		for (int i = 0; i < CounterCount; ++i)
+			LogLine(LogLevel::Info, std::format("[fprof] {:<34} {:9.1f}", kCounterNames[i], gCount[i] / gFrames));
+		for (auto& v : gMs) v = 0;
+		for (auto& v : gCount) v = 0;
+		gFrames = 0;
+		gMaxTotal = 0;
+	}
+#endif
+
 	static void SafeUpdate()
 	{
+#ifdef NVSMP_FRAMEPROF
+		const int frameBefore = gLastGameFrame;
+		const double t0 = nvsmp::fprof::Now();
+#endif
 		__try {
 			Update();
 		} __except (RecordFailure(GetExceptionInformation())) {
 			gFailed = true;
 			ReportFailure();
 		}
+#ifdef NVSMP_FRAMEPROF
+		// Only frames the update ran on (the hook runs more than once a frame; loading skips it).
+		if (gLastGameFrame != frameBefore && !gLoading && !gFailed) {
+			const double ms = nvsmp::fprof::Now() - t0;
+			nvsmp::fprof::gMs[nvsmp::fprof::Total] += ms;
+			nvsmp::fprof::gMaxTotal = std::max(nvsmp::fprof::gMaxTotal, ms);
+			FrameProfReport();
+		}
+#endif
 	}
 
 	static void __cdecl WaitForParallelUpdateHook()
