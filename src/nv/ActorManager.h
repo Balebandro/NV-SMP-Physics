@@ -149,11 +149,12 @@ namespace nvsmp
 			uint32_t shape = 0;                   // its shape then (ShapeOf)
 			RE::NiPointer<RE::NiNode> weaponNode; // its Weapon node, found by that search (held: compared next frames)
 			unsigned scannedAt = 0, seenAt = 0;
+			bool everyFrame = false;              // that search found something it must look at every frame (see scan)
 		};
 		std::unordered_map<void*, ScanState> m_scanStates;   // by actor reference
 		ScanState* m_scanState = nullptr;   // the one being searched (scan() fills its Weapon node)
 		static constexpr unsigned kRescanFrames = 120, kRescansPerFrame = 4, kScanStateSweep = 600;
-		static uint32_t ShapeOf(const RE::NiNode* root, const ScanState& s);
+		static uint32_t ShapeOf(const RE::NiNode* root, const ScanState& s, void* ref);
 		// The low process list (ProcessLists level 3): thousands of actors with a big load order, nearly none with 3D. Walked
 		// a 1/kLowSlices share a frame; the ones with 3D are kept (by list index) and looked at every frame; the whole list is
 		// walked again on any frame the process lists' layout changed (an actor moved level, came or went).
@@ -171,6 +172,7 @@ namespace nvsmp
 		unsigned m_worldObjectsAt = 0;          // the frame the next search starts (sooner when the loaded cells change)
 		int m_worldCell = -1;                   // the loaded cell the search is at (one a frame), -1 between searches
 		uint32_t m_worldCellsShape = 0;         // the loaded cells the last search began with
+		std::vector<void*> m_worldCells;        // and the cells themselves (the search goes through these)
 		std::vector<WorldObject> m_worldPending;   // what the search has found so far
 		bool m_scanWorldObject = false;   // found() is given a world object
 		void scanWorldObjects(const RE::NiPoint3& playerPos);

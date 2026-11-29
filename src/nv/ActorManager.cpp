@@ -1634,6 +1634,7 @@ namespace nvsmp
 		// such slot gets a node of the plugin's of its listed name, held at its rest pose on the limb (PlaceDroppedBones, by listed
 		// name): no physics on a severed limb, its cloth rigid as modelled. Confirmed in game 2026-11-23.
 		if (obj != root && obj->parent == root && obj->m_name && !_strnicmp(obj->m_name, "DismemberedLimb", 15)) {
+			if (m_scanState) m_scanState->everyFrame = true;   // its bones placed every frame, as before (see ScanState)
 			if (auto* limb = obj->AsNode())
 				PlaceDroppedBones(limb, limb, nullptr, true);
 			return;
@@ -1731,6 +1732,8 @@ namespace nvsmp
 						m_menuHair.push_back({ obj, root, NpcOf(m_scanRef), hair });
 					else if (bound)
 						found(root, obj->parent, f.physics.c_str(), &f.names, &f.lists, obj);
+					else if (m_scanState)
+						m_scanState->everyFrame = true;   // looked at again next frame until the game binds it
 				}
 			}
 		}
@@ -1799,6 +1802,8 @@ namespace nvsmp
 				const bool bound = !sk || (sk->bones && headSlot < sk->boneCount && sk->bones[headSlot] && IsLiveBone(sk->bones[headSlot], root, obj->parent));
 				if (bound || BindHairSkin(g, root, models[pick], true))
 					found(root, obj->parent, f.physics.c_str(), &f.names, &f.lists, obj, models[pick]);
+				else if (m_scanState)
+					m_scanState->everyFrame = true;   // tried again next frame
 			}
 		}
 		// The race's head (see RaceHead): the FaceGen face whose race head NIF has physics, the same vertex count. The game skins
@@ -1839,9 +1844,12 @@ namespace nvsmp
 		Game::ForEachLoadedCell([&](void* cell) { cells.push_back(cell); });
 		uint32_t cellsShape = 2166136261u;
 		for (void* c : cells) cellsShape = (cellsShape ^ (uint32_t)(uintptr_t)c) * 16777619u;
-		if (m_worldCell < 0 && (m_frame >= m_worldObjectsAt || cellsShape != m_worldCellsShape)) {
+		// A search that began with other cells starts again with these (it took the list found only once it had walked every
+		// cell of one set: one cell skipped would drop its objects' physics until the next search).
+		if ((m_worldCell < 0 && m_frame >= m_worldObjectsAt) || cellsShape != m_worldCellsShape) {
 			m_worldCell = 0;
 			m_worldCellsShape = cellsShape;
+			m_worldCells = cells;
 			m_worldObjectsAt = m_frame + kWorldObjectRescan;
 			m_worldPending.clear();
 		}
@@ -1849,9 +1857,9 @@ namespace nvsmp
 		// found is taken when the last cell is done.
 		if (m_worldCell >= 0) {
 			NVSMP_FSTEP(WorldRescan);
-			if (m_worldCell < (int)cells.size()) {
+			if (m_worldCell < (int)m_worldCells.size()) {
 				const float reach2 = kWorldObjectReach * kWorldObjectReach;
-				Game::ForEachReference(cells[m_worldCell], [&](void* ref, uint8_t type) {
+				Game::ForEachReference(m_worldCells[m_worldCell], [&](void* ref, uint8_t type) {
 					NVSMP_FCOUNT(WorldRefs, 1);
 					if (type == 0x3B || type == 0x3C) return;   // actors
 					RE::NiNode* root = Game::Get3D(ref);
@@ -1862,7 +1870,7 @@ namespace nvsmp
 					if (file && file[0]) m_worldPending.push_back({ RE::NiPointer<RE::NiNode>(root), file });
 				});
 			}
-			if (++m_worldCell >= (int)cells.size()) {
+			if (++m_worldCell >= (int)m_worldCells.size()) {
 				m_worldCell = -1;
 				if (m_worldPending.size() != m_worldObjects.size())
 					logger::info("[SMP] world objects with physics within {:.0f} units: {}", kWorldObjectReach, m_worldPending.size());
@@ -2103,13 +2111,37 @@ namespace nvsmp
 		}
 	}
 
+	// A Character's biped (Character::GetBiped 0x5D9F90, as itemOfForm reads it): each of its 20 slots' form and loaded 3D node,
+	// hashed. 0 for a creature (no NPC_ base) or a fault.
+	static uint32_t BipedShape(void* ref)
+	{
+		struct BipObject { void* owner; void* part; void* node; bool skinned; };
+		struct BipedAnim { void* root; struct { bool exists; void* bone; } bones[5]; BipObject objects[20]; };
+		typedef BipedAnim*(__thiscall * GetBiped_t)(void*);
+		static const auto getBiped = (GetBiped_t)0x005D9F90;
+		uint32_t h = 2166136261u;
+		__try {
+			if (BipedAnim* biped = getBiped(ref))
+				for (int i = 0; i < 20; ++i) {
+					h = (h ^ (uint32_t)(uintptr_t)biped->objects[i].owner) * 16777619u;
+					h = (h ^ (uint32_t)(uintptr_t)biped->objects[i].node) * 16777619u;
+				}
+		} __except (EXCEPTION_EXECUTE_HANDLER) {
+			return 0;
+		}
+		return h;
+	}
+
 	// What a search of an actor's 3D depends on, cheaply: the root, the models on it (an item the game attaches is a child of the
-	// root, its own node or its shapes) and the model on its Weapon node (found by the last search). Equal: nothing was put on,
-	// taken off or drawn since. FNV-1a over the pointers and counts; reads only the root's and the Weapon node's child arrays.
-	uint32_t ActorManager::ShapeOf(const RE::NiNode* root, const ScanState& s)
+	// root, its own node or its shapes), a Character's biped slots (each worn form and the node it loaded, wherever the game
+	// parented it: hats and glasses go on the skeleton node their NIF names, BipedAnim::AttachToParent 0x4AE250) and the model on
+	// its Weapon node (found by the last search). Equal: nothing was put on, taken off or drawn since. FNV-1a over pointers and
+	// counts.
+	uint32_t ActorManager::ShapeOf(const RE::NiNode* root, const ScanState& s, void* ref)
 	{
 		uint32_t h = 2166136261u;
 		auto mix = [&h](uintptr_t v) { h = (h ^ (uint32_t)v) * 16777619u; };
+		if (NpcOf(ref)) mix(BipedShape(ref));
 		mix((uintptr_t)root);
 		const uint16_t n = root->ChildEnd();
 		mix(n);
@@ -2158,7 +2190,11 @@ namespace nvsmp
 		const uint32_t lowBegin = layout[5], lowEnd = std::min<uint32_t>(layout[9], count);
 		NVSMP_FCOUNT(ProcLow, lowEnd > lowBegin ? lowEnd - lowBegin : 0);
 		uint32_t from = lowBegin, to = lowEnd;
-		if (!m_lowValid || memcmp(layout, m_lowLayout, sizeof(layout)) != 0) {
+		// A kept actor no longer at its place (the list changed inside the low level, its bounds the same): as a layout change.
+		bool moved = false;
+		for (const LowActor& l : m_lowWith3D)
+			if (l.index < lowBegin || l.index >= lowEnd || objs[l.index] != l.ref) { moved = true; break; }
+		if (moved || !m_lowValid || memcmp(layout, m_lowLayout, sizeof(layout)) != 0) {
 			m_lowWith3D.clear();   // walked whole below
 			memcpy(m_lowLayout, layout, sizeof(layout));
 			m_lowValid = true;
@@ -2313,13 +2349,15 @@ namespace nvsmp
 			RE::NiNode* root = std::get<1>(a);
 			void* ref = std::get<2>(a);
 			if (m_raceMenu || ref == player || itemRoots.count(root)) {
+				// Searched in full the first frame it has no item any more (the state's shape is from before the item).
+				if (auto s = m_scanStates.find(ref); s != m_scanStates.end()) s->second.root = nullptr;
 				NVSMP_FCOUNT(ActorsScanned, 1);
 				scanActor(root, ref);
 				continue;
 			}
 			ScanState& st = m_scanStates[ref];
 			st.seenAt = m_frame;
-			const bool changed = st.root != root || st.shape != ShapeOf(root, st);
+			const bool changed = st.everyFrame || st.root != root || st.shape != ShapeOf(root, st, ref);
 			if (!changed && (m_frame - st.scannedAt < kRescanFrames || rescans >= kRescansPerFrame))
 				continue;
 			if (!changed) ++rescans;
@@ -2327,11 +2365,12 @@ namespace nvsmp
 			st.scannedAt = st.root != root ? m_frame - (unsigned)(((uintptr_t)ref >> 4) % kRescanFrames) : m_frame;
 			st.root = root;
 			st.weaponNode = nullptr;
+			st.everyFrame = false;
 			NVSMP_FCOUNT(ActorsScanned, 1);
 			m_scanState = &st;
 			scanActor(root, ref);
 			m_scanState = nullptr;
-			st.shape = ShapeOf(root, st);
+			st.shape = ShapeOf(root, st, ref);
 		}
 		// States of actors no longer in the lists (3D unloaded, deleted) go, with the Weapon nodes they hold.
 		if (m_frame % kScanStateSweep == 0)
@@ -2545,6 +2584,10 @@ namespace nvsmp
 		m_scanStates.clear();
 		m_lowWith3D.clear();
 		m_lowValid = false;
+		m_worldCell = -1;
+		m_worldCellsShape = 0;
+		m_worldCells.clear();
+		m_worldPending.clear();
 		stats = {};
 	}
 
