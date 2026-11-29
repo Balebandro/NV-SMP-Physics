@@ -11,7 +11,10 @@ Once a frame, right after New Vegas has animated every actor and before it draws
 `DrawWorld_WaitForParallelUpdate`), the plugin:
 
 1. finds items with SMP physics on the player and the nearest high-process actors: the
-   `HDT Skinned Mesh Physics Object` string extra data naming their physics XML, as in Skyrim;
+   `HDT Skinned Mesh Physics Object` string extra data naming their physics XML, as in Skyrim.
+   The player and actors with items are searched every frame; any other actor only when its 3D
+   changes (root, models on it, biped slots, the Weapon node's model), at least every 120 frames;
+   the low process list an eighth a frame; placed objects one loaded cell a frame;
 2. builds a physics system for each new one from its XML (FSMP's reader, templates and constraints,
    unchanged) and drops the systems of unequipped items and actors that left range;
 3. reads the animated pose, steps Bullet (FSMP's solver set-up and time stepping) and writes the simulated
