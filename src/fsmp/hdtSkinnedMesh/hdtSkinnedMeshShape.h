@@ -64,6 +64,16 @@ namespace hdt
 		{
 			float margin = 1.0f;
 		} m_shapeProp;
+
+		// New Vegas: per triangle shape, which of this shape's vertices (by the owner body's vertex index) are modelled inside it
+		// (behind its nearest face), as the depth (units, 0 = not) they are pushed out of it from (see SkyrimSystemCreator::markStartsInside).
+		std::vector<std::pair<const PerTriangleShape*, std::vector<uint8_t>>> m_startsInside;
+		const uint8_t* startsInside(const PerTriangleShape* s) const
+		{
+			for (auto& e : m_startsInside)
+				if (e.first == s) return e.second.data();
+			return nullptr;
+		}
 	};
 
 	class PerTriangleShape : public SkinnedMeshShape

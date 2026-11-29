@@ -190,6 +190,12 @@ namespace hdt
 			step(remainingTimeStep);
 		m_reuseContacts = m_keepContacts = false;
 		clearForces();
+		{   // TEMP: crossings pushed back out, logged as they double
+			extern std::atomic<long> g_tempCrossings, g_tempPrevPairs, g_tempAllPairs;
+			static long next = 1;
+			const long c = g_tempCrossings.load();
+			if (c >= next) { logger::info("TEMP crossings pushed back out: {} (pairs with earlier positions {} of {})", c, g_tempPrevPairs.load(), g_tempAllPairs.load()); while (next <= c) next *= 2; }
+		}
 
 		_bodies.clear();
 		_shapes.clear();
@@ -205,6 +211,7 @@ namespace hdt
 	void SkinnedMeshWorld::performDiscreteCollisionDetection()
 	{
 		BT_PROFILE("performDiscreteCollisionDetection");
+		++SkinnedMeshBody::s_collisionPass;
 
 		{
 		NVSMP_PROF(BonesAndBounds);

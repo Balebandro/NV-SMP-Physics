@@ -13,8 +13,10 @@
 #include "hdtSkyrimPhysicsWorld.h"
 
 #include <cctype>
+#include <cstdlib>
 #include <map>
 #include <sstream>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace hdt
@@ -723,6 +725,8 @@ namespace hdt
 		m_deferredBuilds.clear();
 
 		addRigidPieceCollision();
+		twoSidedForThinShapes();
+		markStartsInside();
 
 		// A small system (a charm, a pendant: a few light links on a bone that can move fast, a weapon swung by a
 		// turn) has its joints solved with 4 times the solver's iterations: at 10, a hard turn left a charm's pivots up to
@@ -756,6 +760,167 @@ namespace hdt
 		if (m_staleSlots)
 			logger::info("[SMP] {} skin slot(s) of the item's bones held something other than the skeleton root (left from an earlier attach; not referenced)", m_staleSlots);
 		return m_mesh->valid() ? m_mesh : nullptr;
+	}
+
+	// New Vegas (2026-11-28 user: a Ranger coat shook 7 times as much standing still once its holster collided): per-triangle
+	// collision is one-sided, made for the outside of a solid: a vertex behind a face (within the penetration depth) is pushed
+	// out of its front. A holster is thin straps and plates, a face each side, some flipped, many open edges: the coat beside a
+	// strap was pushed out of one side and then the other, every step. Such a mesh collides two-sided here (penetration 0: a
+	// vertex is kept on the side it is on, whichever way the faces point): when, its vertices joined by place, 3% or more of the
+	// edges exactly two faces share have them wound against each other, or over 40% of its edges are open. (The holster: 10% and 54%;
+	// the legs: 0.15% and 11%.) Logged, so an author sees it.
+	void SkyrimSystemCreator::twoSidedForThinShapes()
+	{
+		for (auto& bodyRef : m_mesh->m_meshes) {
+			SkinnedMeshBody* body = bodyRef.get();
+			PerTriangleShape* ts = body && body->m_shape ? body->m_shape->asPerTriangleShape() : nullptr;
+			if (!ts || ts->m_colliders.empty() || std::fabs(ts->m_shapeProp.penetration) < FLT_EPSILON) continue;
+			std::map<std::tuple<int, int, int>, int> spot;
+			std::vector<int> id(body->m_vertices.size());
+			for (size_t i = 0; i < id.size(); ++i) {
+				const btVector3& p = body->m_vertices[i].m_skinPos;
+				id[i] = spot.emplace(std::make_tuple((int)std::lround(p.x() * 1000), (int)std::lround(p.y() * 1000), (int)std::lround(p.z() * 1000)), (int)i).first->second;
+			}
+			std::map<std::pair<int, int>, std::pair<int, int>> edges;   // (low, high) -> (times low->high, times high->low)
+			for (auto& c : ts->m_colliders) {
+				const int v[3] = { id[c.vertices[0]], id[c.vertices[1]], id[c.vertices[2]] };
+				for (int k = 0; k < 3; ++k) {
+					const int a = v[k], b = v[(k + 1) % 3];
+					if (a == b) continue;
+					auto& e = edges[{ std::min(a, b), std::max(a, b) }];
+					(a < b ? e.first : e.second)++;
+				}
+			}
+			int shared = 0, flipped = 0, open = 0;
+			for (auto& [k, e] : edges) {
+				const int n = e.first + e.second;
+				if (n == 1) ++open;
+				else if (n == 2) { ++shared; if (e.first == 2 || e.second == 2) ++flipped; }   // (an edge of 3 or more faces says nothing of winding)
+			}
+			const float flippedShare = shared ? (float)flipped / shared : 0.0f, openShare = edges.empty() ? 0.0f : (float)open / edges.size();
+			if (flippedShare >= 0.03f || openShare > 0.4f) {
+				logger::info("[SMP] {}: no solid ({:.0f}% of its shared edges flipped, {:.0f}% of its edges open): collides two-sided (penetration {} -> 0)",
+					body->m_name.c_str(), flippedShare * 100, openShare * 100, ts->m_shapeProp.penetration);
+				ts->m_shapeProp.penetration = 0.0f;
+			}
+		}
+	}
+
+	// New Vegas (2026-11-28 user: a Ranger coat caught on its holster once the holster collided, whatever its margin): cloth
+	// modelled clipping into a collision mesh. Per-triangle collision pushes a vertex out of a face's front only while it is
+	// less than the shape's penetration depth behind it; a coat vertex modelled 2-4 units inside the holster (penetration 3)
+	// crossed that depth back and forth as it moved, pushed out on some steps and left in on others, and the cloth snagged.
+	// Here, once per build, in the pose the meshes were modelled in (each body's skin space; the collider's mapped into the
+	// cloth's through a bone both are skinned to), a cloth vertex whose nearest collider face (of those it projects onto,
+	// within a band) has it behind more than half the penetration depth is pushed out of that shape from as deep as it was
+	// modelled (its own penetration depth: PerVertexShape::m_startsInside), so it lies over the shape every step. (2026-11-28
+	// first try left such vertices out of the collision: the holster then showed through the coat.) Small overlaps are pushed
+	// out as before; a vertex outside a thin shape is not marked by its far side.
+	// Two-sided shapes (penetration 0) have no inside and are left alone.
+	void SkyrimSystemCreator::markStartsInside()
+	{
+		if (const char* e = std::getenv("NVSMP_INSIDE"); e && _stricmp(e, "off") == 0) return;   // TEMP A/B test switch (off, skip, push)
+		struct M3x4 { btVector3 c[4]; btVector3 apply(const btVector3& p) const { return c[0] * p.x() + c[1] * p.y() + c[2] * p.z() + c[3]; } };
+		auto toM = [](const btMatrix4x3T& m) { M3x4 r; for (int i = 0; i < 4; ++i) r.c[i] = m.m_col[i]; return r; };
+		auto inverse = [](const M3x4& m, M3x4& out) {
+			const btMatrix3x3 a(m.c[0].x(), m.c[1].x(), m.c[2].x(), m.c[0].y(), m.c[1].y(), m.c[2].y(), m.c[0].z(), m.c[1].z(), m.c[2].z());
+			if (std::fabs(a.determinant()) < 1e-12f) return false;
+			const btMatrix3x3 ai = a.inverse();
+			for (int i = 0; i < 3; ++i) out.c[i] = btVector3(ai[0][i], ai[1][i], ai[2][i]);
+			out.c[3] = -(ai * m.c[3]);
+			return true;
+		};
+		for (auto& clothRef : m_mesh->m_meshes) {
+			SkinnedMeshBody* cloth = clothRef.get();
+			if (!cloth || !cloth->m_shape || cloth->m_shape->asPerTriangleShape()) continue;
+			PerVertexShape* vs = cloth->m_shape->asPerVertexShape();
+			if (!vs) continue;
+			for (auto& bodyRef : m_mesh->m_meshes) {
+				SkinnedMeshBody* body = bodyRef.get();
+				if (!body || body == cloth || !body->m_shape) continue;
+				PerTriangleShape* ts = body->m_shape->asPerTriangleShape();
+				if (!ts || ts->m_colliders.empty()) continue;
+				float pen = ts->m_shapeProp.penetration;
+				if (std::fabs(pen) < FLT_EPSILON) continue;
+				const float sign = pen < 0 ? -1.0f : 1.0f;
+				pen = std::fabs(pen);
+				// The collider's skin space into the cloth's, through a bone both are skinned to.
+				M3x4 toCloth;
+				bool mapped = false;
+				for (auto& bb : body->m_skinnedBones) {
+					for (auto& cb : cloth->m_skinnedBones) {
+						if (cb.ptr != bb.ptr) continue;
+						M3x4 clothBoneToSkin;
+						if (!inverse(toM(cb.vertexToBone), clothBoneToSkin)) continue;
+						const M3x4 bodyToBone = toM(bb.vertexToBone);
+						for (int i = 0; i < 3; ++i) toCloth.c[i] = clothBoneToSkin.c[0] * bodyToBone.c[i].x() + clothBoneToSkin.c[1] * bodyToBone.c[i].y() + clothBoneToSkin.c[2] * bodyToBone.c[i].z();
+						toCloth.c[3] = clothBoneToSkin.apply(bodyToBone.c[3]);
+						mapped = true;
+						break;
+					}
+					if (mapped) break;
+				}
+				if (!mapped) continue;
+				const float band = 2.0f * pen + ts->m_shapeProp.margin + vs->m_shapeProp.margin;
+				std::vector<btVector3> pts(body->m_vertices.size());
+				for (size_t i = 0; i < pts.size(); ++i) pts[i] = toCloth.apply(body->m_vertices[i].m_skinPos);
+				// The faces in a grid of `band`-sized cells, each in every cell its box (grown by the band) touches.
+				struct Face { btVector3 a, n; btVector3 p[3]; };
+				std::vector<Face> faces;
+				faces.reserve(ts->m_colliders.size());
+				for (auto& c : ts->m_colliders) {
+					Face f;
+					for (int k = 0; k < 3; ++k) f.p[k] = pts[c.vertices[k]];
+					btVector3 n = (f.p[1] - f.p[0]).cross(f.p[2] - f.p[0]);
+					if (n.length2() < 1e-12f) continue;
+					f.n = n.normalized() * sign;
+					f.a = f.p[0];
+					faces.push_back(f);
+				}
+				const float cell = std::max(band, 1.0f);
+				auto key = [cell](float x, float y, float z) { return (int64_t)std::floor(x / cell) * 73856093LL ^ (int64_t)std::floor(y / cell) * 19349663LL ^ (int64_t)std::floor(z / cell) * 83492791LL; };
+				std::unordered_map<int64_t, std::vector<int>> grid;
+				for (int fi = 0; fi < (int)faces.size(); ++fi) {
+					btVector3 lo = faces[fi].p[0], hi = faces[fi].p[0];
+					for (int k = 1; k < 3; ++k) { lo.setMin(faces[fi].p[k]); hi.setMax(faces[fi].p[k]); }
+					for (float x = std::floor((lo.x() - band) / cell); x <= std::floor((hi.x() + band) / cell); x += 1)
+						for (float y = std::floor((lo.y() - band) / cell); y <= std::floor((hi.y() + band) / cell); y += 1)
+							for (float z = std::floor((lo.z() - band) / cell); z <= std::floor((hi.z() + band) / cell); z += 1)
+								grid[(int64_t)x * 73856093LL ^ (int64_t)y * 19349663LL ^ (int64_t)z * 83492791LL].push_back(fi);
+				}
+				std::vector<uint8_t> flags(cloth->m_vertices.size(), 0);
+				int marked = 0;
+				float deepest = 0.0f;
+				for (auto& c : vs->m_colliders) {
+					const btVector3 p = cloth->m_vertices[c.vertex].m_skinPos;
+					auto it = grid.find(key(p.x(), p.y(), p.z()));
+					if (it == grid.end()) continue;
+					float nearest = 1e30f, nearestSide = 0.0f;
+					for (int fi : it->second) {
+						const Face& f = faces[fi];
+						const float d = (p - f.a).dot(f.n);
+						if (std::fabs(d) > band || std::fabs(d) >= nearest) continue;
+						const btVector3 q = p - f.n * d;   // onto the face's plane: inside the triangle?
+						const btVector3 e0 = (f.p[1] - f.p[0]).cross(q - f.p[0]), e1 = (f.p[2] - f.p[1]).cross(q - f.p[1]), e2 = (f.p[0] - f.p[2]).cross(q - f.p[2]);
+						const btVector3 fn = (f.p[1] - f.p[0]).cross(f.p[2] - f.p[0]);
+						if (e0.dot(fn) < 0 || e1.dot(fn) < 0 || e2.dot(fn) < 0) continue;
+						nearest = std::fabs(d);
+						nearestSide = d;
+					}
+					// Its flag: the depth it is pushed out from (units), as deep as it was modelled plus both margins and one unit.
+				if (nearest < 1e30f && nearestSide < -0.5f * pen && !flags[c.vertex]) {
+					flags[c.vertex] = (uint8_t)std::min(255.0f, std::ceil(-nearestSide + ts->m_shapeProp.margin + vs->m_shapeProp.margin + 1.0f));
+					deepest = std::max(deepest, -nearestSide);
+					++marked;
+				}
+				}
+				if (marked) {
+					vs->m_startsInside.emplace_back(ts, std::move(flags));
+					logger::info("[SMP] {}: {} vertices modelled inside {} (up to {:.1f} behind its faces, its penetration {:.1f}): pushed out from as deep",
+						cloth->m_name.c_str(), marked, body->m_name.c_str(), deepest, pen);
+				}
+			}
+		}
 	}
 
 	// New Vegas: solid collision for rigid pieces against a rigid wall, made from the item's own collision meshes, so no

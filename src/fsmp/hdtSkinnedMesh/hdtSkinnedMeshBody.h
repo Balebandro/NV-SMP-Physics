@@ -89,6 +89,11 @@ namespace hdt
 
 		std::vector<Vertex> m_vertices;
 		std::vector<VertexPos> m_vpos;
+		// New Vegas: the positions of the collision pass before (m_vposPass - 1 or earlier: m_vposPrevPass says which), so a
+		// triangle shape can tell a vertex it moved through (see CollisionChecker<PerTriangleShape>). 0: none yet.
+		std::vector<VertexPos> m_vposPrev;
+		uint32_t m_vposPass = 0, m_vposPrevPass = 0;
+		static uint32_t s_collisionPass;   // the collision pass now (SkinnedMeshWorld::performDiscreteCollisionDetection)
 
 		std::vector<RE::BSFixedString> m_tags;
 		std::unordered_set<RE::BSFixedString> m_canCollideWithTags;

@@ -38,8 +38,16 @@ namespace hdt
 	}
 #endif
 
+	uint32_t SkinnedMeshBody::s_collisionPass = 0;
+
 	void SkinnedMeshBody::internalUpdate()
 	{
+		// New Vegas: last pass's positions kept (once a pass: a body can be skinned again in the same one)
+		if (m_vposPass != s_collisionPass) {
+			m_vposPrev = m_vpos;
+			m_vposPrevPass = m_vposPass;
+			m_vposPass = s_collisionPass;
+		}
 		const size_t numBones = m_skinnedBones.size();
 		const auto* __restrict skinnedBones = m_skinnedBones.data();
 		auto* __restrict bonesDst = m_bones.data();

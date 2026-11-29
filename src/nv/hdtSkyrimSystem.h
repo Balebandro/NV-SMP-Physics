@@ -339,6 +339,8 @@ namespace hdt
 		// on their parents, so it renders at rest instead of stretched toward the skeleton root.
 		RE::BSTSmartPointer<SkyrimSystem> bindOnlySystem(RE::NiNode* skeleton, RE::NiAVObject* model);
 		void addRigidPieceCollision();
+		void twoSidedForThinShapes();   // a body mesh that is no solid (thin, double-sided, open) collides two-sided
+		void markStartsInside();   // cloth vertices modelled inside a triangle shape are not collided with it
 		void addGroundPlane();
 		RE::BSTSmartPointer<SkyrimBody> readVirtualLegs();
 		struct CapsuleSegment { SkyrimBone* bone; RE::NiPoint3 a, b; float ra, rb; };   // world ends, a radius at each

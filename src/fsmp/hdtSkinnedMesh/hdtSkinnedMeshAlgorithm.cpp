@@ -1,6 +1,10 @@
 #include "hdtSkinnedMeshAlgorithm.h"
 #include "hdtCollider.h"
 #include <tbb/task_arena.h>
+#include <cstdlib>
+
+std::atomic<long> g_tempCrossings{ 0 };   // TEMP: crossings pushed back out (logged by SkinnedMeshWorld::stepSimulation)
+std::atomic<long> g_tempPrevPairs{ 0 }, g_tempAllPairs{ 0 };   // TEMP: vertex-triangle shape pairs with / without both bodies' earlier positions
 
 namespace hdt
 {
@@ -23,9 +27,25 @@ namespace hdt
 			sp1 = &b->m_shapeProp;
 			results = r;
 			numResults = 0;
+			if constexpr (std::is_same_v<T, PerTriangleShape>) {
+				insideFlags = a->startsInside(b);
+				auto* ba = a->m_owner;
+				auto* bb = b->m_owner;
+				++g_tempAllPairs;
+				static const bool noCross = std::getenv("NVSMP_NOCROSS") != nullptr;   // TEMP A/B test switch
+				if (!noCross && ba->m_vposPrevPass && ba->m_vposPrevPass == bb->m_vposPrevPass && ba->m_vposPass == bb->m_vposPass &&
+					ba->m_vposPrev.size() == ba->m_vpos.size() && bb->m_vposPrev.size() == bb->m_vpos.size()) {
+					prev0 = ba->m_vposPrev.data();
+					prev1 = bb->m_vposPrev.data();
+					++g_tempPrevPairs;
+				}
+			}
 		}
 
 		VertexPos* v0;
+		const uint8_t* insideFlags = nullptr;   // New Vegas: the vertices modelled inside the triangle shape (PerVertexShape::m_startsInside)
+		const VertexPos* prev0 = nullptr;       // New Vegas: both bodies' positions at the same earlier pass, when there are (crossings)
+		const VertexPos* prev1 = nullptr;
 		VertexPos* v1;
 		ColliderTree* c0;
 		ColliderTree* c1;
@@ -152,6 +172,12 @@ namespace hdt
 
 		bool checkCollide(Collider* a, Collider* b, CollisionResult& res)
 		{
+			// New Vegas: a vertex modelled inside this shape (cloth clipping into a holster) is pushed out from as deep as it was
+			// modelled (its flag: that depth in units): at the shape's own penetration depth it crossed in and out of it, pushed out on
+			// some steps and left in on others, and the cloth caught on the shape (left alone instead, the shape showed through).
+			const float insideDepth = this->insideFlags ? (float)this->insideFlags[a->vertex] : 0.0f;
+			static const bool insideSkip = [] { const char* e = std::getenv("NVSMP_INSIDE"); return e && _stricmp(e, "skip") == 0; }();   // TEMP A/B test switch
+			if (insideSkip && insideDepth > 0.0f) return false;
 			auto s = this->v0[a->vertex];
 			auto r = s.marginMultiplier() * this->sp0->margin;
 			auto p0 = this->v1[b->vertices[0]];
@@ -176,6 +202,8 @@ namespace hdt
 				normal = _mm_sub_ps(_mm_setzero_ps(), normal);
 				penetration = -penetration;
 			}
+			if (penetration >= FLT_EPSILON && insideDepth > penetration)
+				penetration = insideDepth;
 
 			auto ap = (s.pos() - p0.pos()).get128();
 			auto distance = _mm_dp_ps(ap, normal, 0x77);
@@ -183,6 +211,21 @@ namespace hdt
 			auto projection = _mm_sub_ps(s.pos().get128(), _mm_mul_ps(normal, distance));
 			float radiusWithMargin = r + margin;
 			bool isInsideContactPlane;
+			// New Vegas (2026-11-28 user: a coat caught behind a leg that swung through it): the vertex was in front of this face
+			// at the pass before and is behind it now, deeper than the penetration depth: the face moved through it in one step
+			// (a fast leg). Pushed back out of the front however deep, instead of left behind it. Not after a jump (a reset,
+			// the bodies recentred): the vertex moved under kCrossMaxMove. Within twice the depth (a step's worth): deeper, it
+			// is past the shape (around a leg to its far side), not through it.
+			if (penetration >= FLT_EPSILON && distanceFromPlane < -penetration && distanceFromPlane > -(2.0f * penetration + radiusWithMargin) && this->prev0) {
+				constexpr float kCrossMaxMove = 60.0f;
+				const btVector3 ps = this->prev0[a->vertex].pos(), q0 = this->prev1[b->vertices[0]].pos(), q1 = this->prev1[b->vertices[1]].pos(), q2 = this->prev1[b->vertices[2]].pos();
+				if ((ps - s.pos()).length2() < kCrossMaxMove * kCrossMaxMove) {
+					btVector3 pn = (q1 - q0).cross(q2 - q0);
+					if (this->sp1->penetration < 0) pn = -pn;
+					if (pn.length2() > FLT_EPSILON && (ps - q0).dot(pn) >= 0.0f)
+					{ penetration = -distanceFromPlane + radiusWithMargin; ++g_tempCrossings; }   // (reaches it: the test below takes it in) TEMP count
+				}
+			}
 			if (penetration >= FLT_EPSILON)
 				isInsideContactPlane = distanceFromPlane < radiusWithMargin && distanceFromPlane >= -penetration;
 			else {
