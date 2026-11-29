@@ -140,11 +140,38 @@ namespace nvsmp
 		// of the player in the loaded cells: looked for every kWorldObjectRescan frames, seen every frame while their 3D is
 		// in the scene. Each is an item on its own root.
 		static constexpr unsigned kWorldObjectRescan = 30;
-		static constexpr unsigned kScanEvery = 4;   // an actor with no physics item scanned every this many frames (see update)
+		// An actor with no physics item is searched again only when its 3D changes: a cheap shape of it (the root, the
+		// models on it, the model on its Weapon node) is compared each frame, and a full search runs at least every
+		// kRescanFrames anyway (a change the shape does not show is found then), at most kRescansPerFrame of those a frame.
+		struct ScanState
+		{
+			const void* root = nullptr;           // the 3D root last searched
+			uint32_t shape = 0;                   // its shape then (ShapeOf)
+			RE::NiPointer<RE::NiNode> weaponNode; // its Weapon node, found by that search (held: compared next frames)
+			unsigned scannedAt = 0, seenAt = 0;
+		};
+		std::unordered_map<void*, ScanState> m_scanStates;   // by actor reference
+		ScanState* m_scanState = nullptr;   // the one being searched (scan() fills its Weapon node)
+		static constexpr unsigned kRescanFrames = 120, kRescansPerFrame = 4, kScanStateSweep = 600;
+		static uint32_t ShapeOf(const RE::NiNode* root, const ScanState& s);
+		// The low process list (ProcessLists level 3): thousands of actors with a big load order, nearly none with 3D. Walked
+		// a 1/kLowSlices share a frame; the ones with 3D are kept (by list index) and looked at every frame; the whole list is
+		// walked again on any frame the process lists' layout changed (an actor moved level, came or went).
+		static constexpr unsigned kLowSlices = 8;
+		struct LowActor { uint32_t index; void* ref; };
+		std::vector<LowActor> m_lowWith3D;
+		uint32_t m_lowLayout[11] = {};   // the lists' array, count and level bounds when m_lowWith3D was made
+		unsigned m_lowSlice = 0;
+		bool m_lowValid = false;
+		void gatherActors(const RE::NiPoint3& playerPos, std::vector<std::tuple<float, RE::NiNode*, void*>>& actors,
+			std::vector<void*>& projectiles, std::vector<void*>& explosions);
 		static constexpr float kWorldObjectReach = 4096.0f;
 		struct WorldObject { RE::NiPointer<RE::NiNode> root; std::string file; };
 		std::vector<WorldObject> m_worldObjects;
-		unsigned m_worldObjectsAt = 0;
+		unsigned m_worldObjectsAt = 0;          // the frame the next search starts (sooner when the loaded cells change)
+		int m_worldCell = -1;                   // the loaded cell the search is at (one a frame), -1 between searches
+		uint32_t m_worldCellsShape = 0;         // the loaded cells the last search began with
+		std::vector<WorldObject> m_worldPending;   // what the search has found so far
 		bool m_scanWorldObject = false;   // found() is given a world object
 		void scanWorldObjects(const RE::NiPoint3& playerPos);
 		// Actors' collision stand-ins for world objects' cloth (SkyrimSystemCreator::createStandIn): only while a world object's

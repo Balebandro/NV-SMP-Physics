@@ -1623,6 +1623,9 @@ namespace nvsmp
 		if (!obj || depth > 48)
 			return;
 		NVSMP_FCOUNT(NodesVisited, 1);
+		// The actor's Weapon node, for its scan state's shape (see ShapeOf): a weapon drawn or swapped there changes it.
+		if (m_scanState && !m_scanState->weaponNode && obj->m_name && !_stricmp(obj->m_name, "Weapon"))
+			if (auto* node = obj->AsNode()) m_scanState->weaponNode = RE::NiPointer<RE::NiNode>(node);
 		// A severed limb (2026-11-23 tester report: its cut edge stretched back to the body). Actor::DismemberLimb clones the limb's
 		// bones under a node "DismemberedLimbN <limb>" on the actor's root, and Actor::HideDismemberedLimb clones each item skinned to
 		// the limb beside them and rebinds its skin by name to those bones (BipedAnim::AttachToSkeleton 0x4ADE40): a slot whose bone
@@ -1831,13 +1834,24 @@ namespace nvsmp
 	void ActorManager::scanWorldObjects(const RE::NiPoint3& playerPos)
 	{
 		NVSMP_FSTEP(WorldObjects);
-		if (m_frame >= m_worldObjectsAt) {
-			NVSMP_FSTEP(WorldRescan);
+		// The loaded cells, and whether they are the ones the last search began with (a cell change starts one at once).
+		std::vector<void*> cells;
+		Game::ForEachLoadedCell([&](void* cell) { cells.push_back(cell); });
+		uint32_t cellsShape = 2166136261u;
+		for (void* c : cells) cellsShape = (cellsShape ^ (uint32_t)(uintptr_t)c) * 16777619u;
+		if (m_worldCell < 0 && (m_frame >= m_worldObjectsAt || cellsShape != m_worldCellsShape)) {
+			m_worldCell = 0;
+			m_worldCellsShape = cellsShape;
 			m_worldObjectsAt = m_frame + kWorldObjectRescan;
-			std::vector<WorldObject> objects;
-			const float reach2 = kWorldObjectReach * kWorldObjectReach;
-			Game::ForEachLoadedCell([&](void* cell) {
-				Game::ForEachReference(cell, [&](void* ref, uint8_t type) {
+			m_worldPending.clear();
+		}
+		// One loaded cell a frame (2026-11-29: the whole search at once was a hitch every kWorldObjectRescan frames); the list
+		// found is taken when the last cell is done.
+		if (m_worldCell >= 0) {
+			NVSMP_FSTEP(WorldRescan);
+			if (m_worldCell < (int)cells.size()) {
+				const float reach2 = kWorldObjectReach * kWorldObjectReach;
+				Game::ForEachReference(cells[m_worldCell], [&](void* ref, uint8_t type) {
 					NVSMP_FCOUNT(WorldRefs, 1);
 					if (type == 0x3B || type == 0x3C) return;   // actors
 					RE::NiNode* root = Game::Get3D(ref);
@@ -1845,12 +1859,16 @@ namespace nvsmp
 					const RE::NiPoint3 d = root->world.translate - playerPos;
 					if (d.x * d.x + d.y * d.y + d.z * d.z > reach2) return;
 					const char* file = root->FindStringExtra(kPhysicsKey);
-					if (file && file[0]) objects.push_back({ RE::NiPointer<RE::NiNode>(root), file });
+					if (file && file[0]) m_worldPending.push_back({ RE::NiPointer<RE::NiNode>(root), file });
 				});
-			});
-			if (objects.size() != m_worldObjects.size())
-				logger::info("[SMP] world objects with physics within {:.0f} units: {}", kWorldObjectReach, objects.size());
-			m_worldObjects.swap(objects);
+			}
+			if (++m_worldCell >= (int)cells.size()) {
+				m_worldCell = -1;
+				if (m_worldPending.size() != m_worldObjects.size())
+					logger::info("[SMP] world objects with physics within {:.0f} units: {}", kWorldObjectReach, m_worldPending.size());
+				m_worldObjects.swap(m_worldPending);
+				m_worldPending.clear();
+			}
 		}
 		m_scanWorldObject = true;
 		for (auto& o : m_worldObjects)
@@ -2085,6 +2103,85 @@ namespace nvsmp
 		}
 	}
 
+	// What a search of an actor's 3D depends on, cheaply: the root, the models on it (an item the game attaches is a child of the
+	// root, its own node or its shapes) and the model on its Weapon node (found by the last search). Equal: nothing was put on,
+	// taken off or drawn since. FNV-1a over the pointers and counts; reads only the root's and the Weapon node's child arrays.
+	uint32_t ActorManager::ShapeOf(const RE::NiNode* root, const ScanState& s)
+	{
+		uint32_t h = 2166136261u;
+		auto mix = [&h](uintptr_t v) { h = (h ^ (uint32_t)v) * 16777619u; };
+		mix((uintptr_t)root);
+		const uint16_t n = root->ChildEnd();
+		mix(n);
+		for (uint16_t i = 0; i < n; ++i) mix((uintptr_t)root->children[i]);
+		if (const RE::NiNode* w = s.weaponNode.get()) {
+			const uint16_t m = w->ChildEnd();
+			mix(m);
+			for (uint16_t i = 0; i < m; ++i) mix((uintptr_t)w->children[i]);
+		}
+		return h;
+	}
+
+	// The process lists' actors with 3D (the player excluded), and their projectiles and explosions. High, middle-high and
+	// middle-low process every frame, as Game::ForEachProcessActor walks them; the low process as m_lowWith3D says (a share a
+	// frame, the ones with 3D every frame, all of it when the lists' layout changed). 2026-11-28 owner's game: about 8,200
+	// actors a frame in the lists, nearly all low process without 3D.
+	void ActorManager::gatherActors(const RE::NiPoint3& playerPos, std::vector<std::tuple<float, RE::NiNode*, void*>>& actors,
+		std::vector<void*>& projectiles, std::vector<void*>& explosions)
+	{
+		char* pl = (char*)Game::kProcessLists;
+		void** objs = *(void***)(pl + 0x08);
+		const uint16_t count = *(uint16_t*)(pl + 0x0E);
+		if (!objs) { m_lowValid = false; m_lowWith3D.clear(); return; }
+		void* player = Game::Player();
+		auto take = [&](void* ref) {   // true: an actor with 3D
+			NVSMP_FCOUNT(ProcEntries, 1);
+			if (Game::IsProjectile(ref)) { projectiles.push_back(ref); return false; }
+			if (Game::IsExplosion(ref)) { explosions.push_back(ref); return false; }
+			if (auto* root = Game::Get3D(ref)) {
+				actors.push_back({ (root->world.translate - playerPos).Length(), root, ref });
+				return true;
+			}
+			return false;
+		};
+		uint32_t layout[11] = { (uint32_t)(uintptr_t)objs, count, 0, 0, 0, 0, 0, 0, 0, 0, (uint32_t)(uintptr_t)player };
+		for (int level = 0; level < 4; ++level) {
+			layout[2 + level] = *(uint32_t*)(pl + 0x14 + 4 * level);
+			layout[6 + level] = *(uint32_t*)(pl + 0x24 + 4 * level);
+		}
+		for (int level = 0; level < 3; ++level) {
+			const uint32_t end = std::min<uint32_t>(layout[6 + level], count);
+			for (uint32_t i = layout[2 + level]; i < end; ++i)
+				if (objs[i] && objs[i] != player) take(objs[i]);
+		}
+
+		const uint32_t lowBegin = layout[5], lowEnd = std::min<uint32_t>(layout[9], count);
+		NVSMP_FCOUNT(ProcLow, lowEnd > lowBegin ? lowEnd - lowBegin : 0);
+		uint32_t from = lowBegin, to = lowEnd;
+		if (!m_lowValid || memcmp(layout, m_lowLayout, sizeof(layout)) != 0) {
+			m_lowWith3D.clear();   // walked whole below
+			memcpy(m_lowLayout, layout, sizeof(layout));
+			m_lowValid = true;
+		} else if (lowEnd > lowBegin) {
+			const uint32_t per = (lowEnd - lowBegin + kLowSlices - 1) / kLowSlices;
+			m_lowSlice = (m_lowSlice + 1) % kLowSlices;
+			from = std::min(lowEnd, lowBegin + m_lowSlice * per);
+			to = std::min(lowEnd, from + per);
+		}
+		// The kept ones outside this frame's share, still at their place in the lists and still with 3D (one that lost it, or
+		// moved, is found again by its share).
+		size_t kept = 0;
+		for (const LowActor& l : m_lowWith3D) {
+			if (l.index >= from && l.index < to) continue;   // looked at again with the share
+			if (l.index < lowBegin || l.index >= lowEnd || objs[l.index] != l.ref || !take(l.ref)) continue;
+			m_lowWith3D[kept++] = l;
+		}
+		m_lowWith3D.resize(kept);
+		for (uint32_t i = from; i < to; ++i)
+			if (objs[i] && objs[i] != player && take(objs[i]))
+				m_lowWith3D.push_back({ i, objs[i] });
+	}
+
 	void ActorManager::scanActor(RE::NiNode* root, void* ref)
 	{
 		m_scanRef = ref;
@@ -2191,22 +2288,7 @@ namespace nvsmp
 		RE::NiPoint3 playerPos = playerRoot ? playerRoot->world.translate : RE::NiPoint3{};
 		// The process lists hold projectiles too (MobileObjects in the high process): kept apart (see pushByProjectiles).
 		std::vector<void*> projectiles, explosions;
-#ifdef NVSMP_FRAMEPROF
-		{
-			char* pl = (char*)Game::kProcessLists;
-			const uint16_t count = *(uint16_t*)(pl + 0x0E);
-			const uint32_t lowBegin = *(uint32_t*)(pl + 0x14 + 12), lowEnd = std::min<uint32_t>(*(uint32_t*)(pl + 0x24 + 12), count);
-			NVSMP_FCOUNT(ProcLow, lowEnd > lowBegin ? lowEnd - lowBegin : 0);
-		}
-#endif
-		Game::ForEachProcessActor([&](void* ref) {
-			NVSMP_FCOUNT(ProcEntries, 1);
-			if (Game::IsProjectile(ref)) { projectiles.push_back(ref); return; }
-			if (Game::IsExplosion(ref)) { explosions.push_back(ref); return; }
-			if (auto* root = Game::Get3D(ref)) {
-				actors.push_back({ (root->world.translate - playerPos).Length(), root, ref });
-			}
-		});
+		gatherActors(playerPos, actors, projectiles, explosions);
 #ifdef NVSMP_FRAMEPROF
 		fprof::gMs[fprof::ProcessWalk] += fprof::Now() - fprofT;
 		fprofT = fprof::Now();
@@ -2217,20 +2299,44 @@ namespace nvsmp
 		fprof::gMs[fprof::Sort] += fprof::Now() - fprofT;
 #endif
 
-		// An actor with no physics item is scanned every kScanEvery frames, a share of them each frame (2026-11-25 profile: the full
-		// scan was 0.13 ms a frame for 17 actors / 3300 nodes with nothing found); an item it puts on is found up to that many
-		// frames later. Every frame: the player, any actor with an item (its checks, see found), and all in the race menu.
+		// Every frame: the player, any actor with an item (its checks, see found), and all in the race menu. An actor with no
+		// physics item only when its 3D's shape changed (a model put on or taken off, a weapon drawn, new 3D), else at least
+		// every kRescanFrames (staggered, at most kRescansPerFrame of those a frame): see ScanState. 2026-11-28 owner's profile:
+		// 0.7 ms a frame in Freeside, 1.9 ms on the Strip (64 NPCs in full AI), nearly all of it searching models with nothing
+		// to find.
 		{
 		NVSMP_FSTEP(ActorScan);
 		std::unordered_set<void*> itemRoots;
 		for (auto& [key, item] : m_items) itemRoots.insert(key.first);
+		unsigned rescans = 0;
 		for (auto& a : actors) {
+			RE::NiNode* root = std::get<1>(a);
 			void* ref = std::get<2>(a);
-			if (!m_raceMenu && ref != player && !itemRoots.count(std::get<1>(a)) && ((((uintptr_t)ref >> 4) + m_frame) % kScanEvery) != 0)
+			if (m_raceMenu || ref == player || itemRoots.count(root)) {
+				NVSMP_FCOUNT(ActorsScanned, 1);
+				scanActor(root, ref);
 				continue;
+			}
+			ScanState& st = m_scanStates[ref];
+			st.seenAt = m_frame;
+			const bool changed = st.root != root || st.shape != ShapeOf(root, st);
+			if (!changed && (m_frame - st.scannedAt < kRescanFrames || rescans >= kRescansPerFrame))
+				continue;
+			if (!changed) ++rescans;
+			// New 3D: the next safety search staggered over kRescanFrames (actors loaded together are not searched together).
+			st.scannedAt = st.root != root ? m_frame - (unsigned)(((uintptr_t)ref >> 4) % kRescanFrames) : m_frame;
+			st.root = root;
+			st.weaponNode = nullptr;
 			NVSMP_FCOUNT(ActorsScanned, 1);
-			scanActor(std::get<1>(a), ref);
+			m_scanState = &st;
+			scanActor(root, ref);
+			m_scanState = nullptr;
+			st.shape = ShapeOf(root, st);
 		}
+		// States of actors no longer in the lists (3D unloaded, deleted) go, with the Weapon nodes they hold.
+		if (m_frame % kScanStateSweep == 0)
+			for (auto it = m_scanStates.begin(); it != m_scanStates.end();)
+				it = m_frame - it->second.seenAt > kScanStateSweep ? m_scanStates.erase(it) : std::next(it);
 		}
 		// The player's first-person model: the weapon it holds (a charm) and the worn items it holds again get physics of their
 		// own, on that model. The arms of a worn item are seen there: left unbuilt, its SMP bone slots stay on nodes the game
@@ -2436,6 +2542,9 @@ namespace nvsmp
 			if (item.system)
 				{ ReleaseCpuSkins(item); hdt::SkyrimPhysicsWorld::get()->removeSkinnedMeshSystem(item.system.get()); }
 		m_items.clear();
+		m_scanStates.clear();
+		m_lowWith3D.clear();
+		m_lowValid = false;
 		stats = {};
 	}
 
