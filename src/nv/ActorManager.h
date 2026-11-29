@@ -153,7 +153,9 @@ namespace nvsmp
 		};
 		std::unordered_map<void*, ScanState> m_scanStates;   // by actor reference
 		ScanState* m_scanState = nullptr;   // the one being searched (scan() fills its Weapon node)
-		static constexpr unsigned kRescanFrames = 120, kRescansPerFrame = 4, kScanStateSweep = 600;
+		static constexpr unsigned kRescanFrames = 30, kRescansPerFrame = 4, kScanStateSweep = 600;
+		static constexpr unsigned kScanEvery = 4;   // bFastScan off: an actor with no physics item searched every this many frames
+		std::unordered_set<void*> m_fastScanLogged;   // actors (and roots) whose fast-search warning was logged (once each)
 		static uint32_t ShapeOf(const RE::NiNode* root, const ScanState& s, void* ref);
 		// The low process list (ProcessLists level 3): thousands of actors with a big load order, nearly none with 3D. Walked
 		// a 1/kLowSlices share a frame; the ones with 3D are kept (by list index) and looked at every frame; the whole list is

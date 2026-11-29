@@ -16,6 +16,7 @@ namespace nvsmp
 		bool collisionThreadsOn = false;  // off: the collision tests all on the physics thread, whatever collisionThreads says (experimental)
 		int collisionThreads = -1;     // extra threads for the collision tests (the physics thread works too): -1 auto, 0 none
 		bool asyncStep = true;         // the step runs on a physics thread while the game draws (the bones a frame behind it)
+		bool fastScan = true;          // the cheaper search for SMP items (shape cache, low process a share a frame, a cell a frame); off: every no-item actor every 4th frame, all lists and cells at once
 		float gravityScale = 1.0f;
 		bool unclampedResets = true;   // turning faster than the limit below resets the physics
 		float resetAngle = 120.0f;     // per second (FSMP's unclamped-reset-angle)

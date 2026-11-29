@@ -168,20 +168,37 @@ namespace Game
 	// Every actor in a process list, the player excluded: high, middle-high, middle-low and low process (the game moves
 	// actors down the levels with distance; the lower ones are still drawn). ProcessLists' one array holds all four,
 	// each level from its begin index (0x14 + 4 * level) to its end index (0x24 + 4 * level).
+	// The only place that knows ProcessLists' layout: ForEachProcessActor and ActorManager::gatherActors both read it here.
+	struct ProcessLevels
+	{
+		void** objs;
+		uint16_t count;
+		uint32_t begin[4], end[4];   // end clamped to count
+	};
+	inline bool GetProcessLevels(ProcessLevels& p)
+	{
+		char* pl = (char*)kProcessLists;
+		p.objs = *(void***)(pl + 0x08);
+		p.count = *(uint16_t*)(pl + 0x0E);
+		if (!p.objs)
+			return false;
+		for (int level = 0; level < 4; ++level) {
+			p.begin[level] = *(uint32_t*)(pl + 0x14 + 4 * level);
+			p.end[level] = std::min<uint32_t>(*(uint32_t*)(pl + 0x24 + 4 * level), p.count);
+		}
+		return true;
+	}
+
 	template <class F>
 	inline void ForEachProcessActor(F&& f)
 	{
-		char* pl = (char*)kProcessLists;
-		void** objs = *(void***)(pl + 0x08);
-		uint16_t count = *(uint16_t*)(pl + 0x0E);
-		if (!objs)
+		ProcessLevels p;
+		if (!GetProcessLevels(p))
 			return;
-		for (int level = 0; level < 4; ++level) {
-			uint32_t begin = *(uint32_t*)(pl + 0x14 + 4 * level), end = std::min<uint32_t>(*(uint32_t*)(pl + 0x24 + 4 * level), count);
-			for (uint32_t i = begin; i < end; ++i)
-				if (objs[i] && objs[i] != Player())
-					f(objs[i]);
-		}
+		for (int level = 0; level < 4; ++level)
+			for (uint32_t i = p.begin[level]; i < p.end[level]; ++i)
+				if (p.objs[i] && p.objs[i] != Player())
+					f(p.objs[i]);
 	}
 
 	// The loaded cells: the interior one (TES +0x34), else the exterior grid's (TES::pGridCellArray +0x08: its size a side

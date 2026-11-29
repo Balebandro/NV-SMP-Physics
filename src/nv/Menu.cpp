@@ -206,6 +206,7 @@ static void BuildUI() {
 	}
 	if (ImGui::CollapsingHeader("Performance")) {
 		changed |= ImGui::Checkbox("Step on its own thread", &s.asyncStep); Help("The simulation runs on a thread of its own while the game draws the frame, instead of holding the frame up. The cloth answers the body's moves a frame later.");
+		changed |= ImGui::Checkbox("Fast item search", &s.fastScan); Help("Actors without SMP items are searched again only when their models change (and every half second anyway), far-away actors a share a frame. Off: the older, slower search, for checking whether a missing physics item is this search's fault.");
 		ImGui::TextDisabled("Game thread: %.2f ms of %.2f ms", world->m_averageMainMs, world->m_averageStepMs);
 		changed |= ImGui::SliderFloat("Collision distance", &s.collisionDistance, 0.0f, 20000.0f, "%.0f"); Help("Actors farther than this keep their physics (swing, gravity) but without collision, the expensive part: cloth may pass through the body, which hardly shows at that distance. The player always collides.");
 		changed |= ImGui::SliderInt("Max actors", &s.maxActors, 1, 40); Help("Most actors with collision at once, nearest first. The others keep their physics without collision.");

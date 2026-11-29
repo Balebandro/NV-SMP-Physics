@@ -69,7 +69,7 @@ namespace nvsmp
 		Settings& s = gSettings;
 		return {
 			{ "bEnabled", 0, 0, &s.enabled }, { "fCollisionDistance", &s.collisionDistance },{ "iMaxActors", 0, &s.maxActors },
-			{ "iMinFps", 0, &s.minFps }, { "iMaxSubSteps", 0, &s.maxSubSteps }, { "iSolverIterations", 0, &s.solverIterations }, { "bCollisionThreads", 0, 0, &s.collisionThreadsOn }, { "iCollisionThreads", 0, &s.collisionThreads },{ "bAsyncStep", 0, 0, &s.asyncStep },
+			{ "iMinFps", 0, &s.minFps }, { "iMaxSubSteps", 0, &s.maxSubSteps }, { "iSolverIterations", 0, &s.solverIterations }, { "bCollisionThreads", 0, 0, &s.collisionThreadsOn }, { "iCollisionThreads", 0, &s.collisionThreads },{ "bAsyncStep", 0, 0, &s.asyncStep }, { "bFastScan", 0, 0, &s.fastScan },
 			{ "fGravityScale", &s.gravityScale }, { "bUnclampedResets", 0, 0, &s.unclampedResets }, { "fResetAngle", &s.resetAngle },
 			{ "bWind", 0, 0, &s.wind }, { "fWindStrength", &s.windStrength }, { "bWindInInteriors", 0, 0, &s.windInInteriors }, { "bCollisions", 0, 0, &s.collisions }, { "bCollideOncePerFrame", 0, 0, &s.collideOncePerFrame },
 			{ "bGround", 0, 0, &s.ground }, { "bJitterFilter", 0, 0, &s.jitterFilter }, { "fJitterSmoothing", &s.jitterSmoothing },

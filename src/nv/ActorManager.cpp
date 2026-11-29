@@ -105,10 +105,15 @@ namespace nvsmp
 	// byListedName (a severed limb, see scan): BipedAnim::AttachToSkeleton put every slot whose bone the limb lacks (an SMP bone,
 	// the pelvis) on the limb's root, so a slot on a live bone counts only when that bone has the name the shape's "SMP Bones"
 	// list gives the slot; the rest get the plugin's nodes of their listed names, at rest on the limb.
+	// Calls of the bone-placing functions that must run every frame (PlaceDroppedBones, PlaceFaceBones): update() compares it
+	// around a cached actor's search to catch one made without ScanState::everyFrame set (see scan).
+	static unsigned s_perFrameWork = 0;
+
 	static void PlaceDroppedBones(RE::NiAVObject* obj, RE::NiNode* actor, RE::NiAVObject* model, bool byListedName = false, int depth = 0)
 	{
 		if (!obj || depth > 64)
 			return;
+		if (depth == 0) ++s_perFrameWork;
 		if (auto* g = hdt::castNiGeometry(obj)) {
 			auto* skin = g->skinInstance;
 			if (!g->FindStringExtra("SMP Bones") || !skin || !skin->bones || !skin->skinData || !skin->skinData->boneData)
@@ -183,6 +188,7 @@ namespace nvsmp
 	static void PlaceFaceBones(RE::NiGeometry* g, RE::NiAVObject* actor, const std::vector<std::string>& names = {},
 		const std::unordered_map<std::string, RE::NiAVObject*>* bones = nullptr)
 	{
+		++s_perFrameWork;
 		__try {
 			auto* skin = g->skinInstance;
 			if (!skin || !skin->bones || !skin->skinData || !skin->skinData->boneData) return;
@@ -1618,6 +1624,10 @@ namespace nvsmp
 		}
 	}
 
+	// RULE (fast search, see ScanState): an actor without an item is not searched every frame, only when its models' shape
+	// changes or every kRescanFrames. Anything here that must happen every frame for such an actor (placing bones, binding
+	// a skin the game has not bound yet, retrying) has to set m_scanState->everyFrame (when m_scanState is set), as the
+	// severed limb and unbound hair cases below do. Bone placing that forgets it is logged once (s_perFrameWork in update).
 	void ActorManager::scan(RE::NiNode* root, RE::NiAVObject* obj, int depth)
 	{
 		if (!obj || depth > 48)
@@ -1855,7 +1865,7 @@ namespace nvsmp
 		}
 		// One loaded cell a frame (2026-11-29: the whole search at once was a hitch every kWorldObjectRescan frames); the list
 		// found is taken when the last cell is done.
-		if (m_worldCell >= 0) {
+		if (m_worldCell >= 0) do {
 			NVSMP_FSTEP(WorldRescan);
 			if (m_worldCell < (int)m_worldCells.size()) {
 				const float reach2 = kWorldObjectReach * kWorldObjectReach;
@@ -1877,7 +1887,7 @@ namespace nvsmp
 				m_worldObjects.swap(m_worldPending);
 				m_worldPending.clear();
 			}
-		}
+		} while (!gSettings.fastScan && m_worldCell >= 0);   // bFastScan off: every cell this frame, as before
 		m_scanWorldObject = true;
 		for (auto& o : m_worldObjects)
 			if (o.root && o.root->parent) found(o.root.get(), o.root.get(), o.file.c_str());
@@ -2161,10 +2171,10 @@ namespace nvsmp
 	void ActorManager::gatherActors(const RE::NiPoint3& playerPos, std::vector<std::tuple<float, RE::NiNode*, void*>>& actors,
 		std::vector<void*>& projectiles, std::vector<void*>& explosions)
 	{
-		char* pl = (char*)Game::kProcessLists;
-		void** objs = *(void***)(pl + 0x08);
-		const uint16_t count = *(uint16_t*)(pl + 0x0E);
-		if (!objs) { m_lowValid = false; m_lowWith3D.clear(); return; }
+		Game::ProcessLevels pl;
+		if (!Game::GetProcessLevels(pl)) { m_lowValid = false; m_lowWith3D.clear(); return; }
+		void** objs = pl.objs;
+		const uint16_t count = pl.count;
 		void* player = Game::Player();
 		auto take = [&](void* ref) {   // true: an actor with 3D
 			NVSMP_FCOUNT(ProcEntries, 1);
@@ -2176,18 +2186,22 @@ namespace nvsmp
 			}
 			return false;
 		};
+		if (!gSettings.fastScan) {   // bFastScan off: the older walk, every level whole every frame
+			m_lowValid = false;
+			m_lowWith3D.clear();
+			Game::ForEachProcessActor([&](void* ref) { take(ref); });
+			return;
+		}
 		uint32_t layout[11] = { (uint32_t)(uintptr_t)objs, count, 0, 0, 0, 0, 0, 0, 0, 0, (uint32_t)(uintptr_t)player };
 		for (int level = 0; level < 4; ++level) {
-			layout[2 + level] = *(uint32_t*)(pl + 0x14 + 4 * level);
-			layout[6 + level] = *(uint32_t*)(pl + 0x24 + 4 * level);
+			layout[2 + level] = pl.begin[level];
+			layout[6 + level] = pl.end[level];
 		}
-		for (int level = 0; level < 3; ++level) {
-			const uint32_t end = std::min<uint32_t>(layout[6 + level], count);
-			for (uint32_t i = layout[2 + level]; i < end; ++i)
+		for (int level = 0; level < 3; ++level)
+			for (uint32_t i = pl.begin[level]; i < pl.end[level]; ++i)
 				if (objs[i] && objs[i] != player) take(objs[i]);
-		}
 
-		const uint32_t lowBegin = layout[5], lowEnd = std::min<uint32_t>(layout[9], count);
+		const uint32_t lowBegin = pl.begin[3], lowEnd = pl.end[3];
 		NVSMP_FCOUNT(ProcLow, lowEnd > lowBegin ? lowEnd - lowBegin : 0);
 		uint32_t from = lowBegin, to = lowEnd;
 		// A kept actor no longer at its place (the list changed inside the low level, its bounds the same): as a layout change.
@@ -2345,9 +2359,23 @@ namespace nvsmp
 		std::unordered_set<void*> itemRoots;
 		for (auto& [key, item] : m_items) itemRoots.insert(key.first);
 		unsigned rescans = 0;
+		const bool fast = s.fastScan;
+		// An item on this root (m_items is keyed by (skeleton root, model)).
+		auto itemOn = [this](void* root) -> const Item* {
+			auto it = m_items.lower_bound({ root, nullptr });
+			return it != m_items.end() && it->first.first == root ? &it->second : nullptr;
+		};
 		for (auto& a : actors) {
 			RE::NiNode* root = std::get<1>(a);
 			void* ref = std::get<2>(a);
+			if (!fast) {
+				// bFastScan off: the older search, every kScanEvery frames a share of them each frame.
+				if (!m_raceMenu && ref != player && !itemRoots.count(root) && ((((uintptr_t)ref >> 4) + m_frame) % kScanEvery) != 0)
+					continue;
+				NVSMP_FCOUNT(ActorsScanned, 1);
+				scanActor(root, ref);
+				continue;
+			}
 			if (m_raceMenu || ref == player || itemRoots.count(root)) {
 				// Searched in full the first frame it has no item any more (the state's shape is from before the item).
 				if (auto s = m_scanStates.find(ref); s != m_scanStates.end()) s->second.root = nullptr;
@@ -2367,10 +2395,21 @@ namespace nvsmp
 			st.weaponNode = nullptr;
 			st.everyFrame = false;
 			NVSMP_FCOUNT(ActorsScanned, 1);
+			const unsigned workBefore = s_perFrameWork;
 			m_scanState = &st;
 			scanActor(root, ref);
 			m_scanState = nullptr;
 			st.shape = ShapeOf(root, st, ref);
+			const Item* item = itemOn(root);
+			// The safety search found an item the shape did not show: a gap in ShapeOf (logged once an actor).
+			if (!changed && item && m_fastScanLogged.insert(ref).second)
+				logger::warn("[SMP] fast search: {:08X}'s item {} was found only by the every-{}-frames search (its models' shape did not change)",
+					Game::At<uint32_t>(ref, 0x0C), item->file, kRescanFrames);
+			// Bones placed for an actor left without an item and not on every-frame search: they would be placed only
+			// every kRescanFrames (the rule above scan).
+			if (s_perFrameWork != workBefore && !st.everyFrame && !item && m_fastScanLogged.insert(root).second)
+				logger::warn("[SMP] fast search: {:08X}'s search placed bones without asking to be searched every frame (ScanState::everyFrame)",
+					Game::At<uint32_t>(ref, 0x0C));
 		}
 		// States of actors no longer in the lists (3D unloaded, deleted) go, with the Weapon nodes they hold.
 		if (m_frame % kScanStateSweep == 0)
@@ -2582,6 +2621,7 @@ namespace nvsmp
 				{ ReleaseCpuSkins(item); hdt::SkyrimPhysicsWorld::get()->removeSkinnedMeshSystem(item.system.get()); }
 		m_items.clear();
 		m_scanStates.clear();
+		m_fastScanLogged.clear();
 		m_lowWith3D.clear();
 		m_lowValid = false;
 		m_worldCell = -1;
