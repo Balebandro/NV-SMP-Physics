@@ -3150,6 +3150,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int)
 	float stroke[4] = { -1, 0, 0, 0 };   // --paint-stroke x0 y0 x1 y1 (window fractions): a simulated brush drag from frame 60 to 120, for testing
 	bool buildAfterStroke = false;
 	bool weightsTest = false;   // --weights-test: after the stroke, smooth the chain and grow / fade it at point 2, logging the paint, for testing
+	bool mirrorTest = false;    // --mirror-test: after the stroke, mirror the chain and mirror the copy back, logging the round trip, for testing
 	int shotEvery = 20, shotCount = 0;
 	bool noUi = false, exitAfter = false;
 	for (size_t i = 0; i < args.size(); i++) {
@@ -3211,6 +3212,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int)
 		else if (a == "--async") gAsyncStep = true;
 		else if (a == "--paint-stroke") for (int k = 0; k < 4; k++) stroke[k] = (float)atof(next().c_str());
 		else if (a == "--weights-test") weightsTest = true;
+		else if (a == "--mirror-test") mirrorTest = true;
 		else if (a == "--show") {
 			std::string s = next();
 			gS.showBones = s.find("bones") != std::string::npos;
@@ -3768,11 +3770,12 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int)
 			float mx = io.MousePos.x / std::max(1L, rc.right), my = io.MousePos.y / std::max(1L, rc.bottom);
 			int forced = -1;
 			if (weightsTest && frameNo == 130) maker::WeightsTest();
+			if (mirrorTest && frameNo == 130) { maker::MirrorTest(); if (buildAfterStroke) maker::gM.buildOnOpen = true; }   // the build after it, the copy in
 			if (stroke[0] >= 0 && frameNo >= 60 && frameNo <= 121) {
 				float t = std::min(1.0f, (frameNo - 60) / 60.0f);
 				mx = stroke[0] + (stroke[2] - stroke[0]) * t; my = stroke[1] + (stroke[3] - stroke[1]) * t;
 				forced = frameNo <= 120 ? 1 : 0;
-				if (frameNo == 121 && buildAfterStroke) maker::gM.buildOnOpen = true;
+				if (frameNo == 121 && buildAfterStroke && !mirrorTest) maker::gM.buildOnOpen = true;
 			}
 			// After it, the brush rests (not pressed) a quarter along the stroke until frame 200: the heat map shows the weights
 			// of the chain point nearest the brush (2026-11-14), for --shots to catch.

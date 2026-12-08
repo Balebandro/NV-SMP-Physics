@@ -5,6 +5,7 @@
 //
 //   smprepair edited.nif reference.nif out.nif
 //   smprepair --list in.nif skeleton.nif out.nif    (writes a missing list: see listMode)
+//   smprepair --all-bones in.nif out.nif           (every bone in every skin, for Blender / 3ds Max: see allBonesMode)
 //
 // reference.nif: the file before the edit (smpdress or smpify output). Per shape with "SMP Bones":
 //   - every SMP bone of the old list missing from the skin goes back in, unweighted, its node and skin-to-bone taken
@@ -113,6 +114,105 @@ static int listMode(const char* in, const char* skeletonPath, const char* out)
 	return 0;
 }
 
+// --all-bones (2026-12-08, for Blender / 3ds Max): every bone of the NIF in every skinned shape's skin. The bones are
+// all shapes' skin bones and the nodes named in any "SMP Bones" list; each shape lacking one gets it, unweighted, at
+// the end of its skin (the partitions' slot numbers stay right), its skin-to-bone from a shape that has it (else from
+// the node's place in the NIF). A shape's "SMP Bones" list gets the new slots, each bone's parent as another list
+// gives it; a shape with no list gets one if it now has bones the game's skeleton lacks (a parent somewhere).
+static int allBonesMode(const char* in, const char* out)
+{
+	File f;
+	f.load(in);
+	struct Shape { int block; Geometry g; SkinInstance skin; SkinData sd; std::vector<std::string> slots; bool hasList = false; };
+	std::vector<Shape> shapes;
+	std::vector<std::string> order;                  // every bone, first seen first
+	std::map<std::string, int> nodeOf;               // bone -> its node block
+	std::map<std::string, Transform> bind;           // bone -> its place in the root's parent's space (inverse skin-to-bone, R taken out)
+	std::map<std::string, std::string> parentOf;     // from the lists
+	auto see = [&](const std::string& n, int node) { if (!nodeOf.count(n)) { nodeOf[n] = node; order.push_back(n); } };
+	for (size_t si = 0; si < f.blocks.size(); si++) {
+		const std::string& type = f.typeOf(si);
+		if (type != "NiTriShape" && type != "NiTriStrips") continue;
+		Shape s;
+		s.block = (int)si;
+		s.g.read(f.blocks[si]);
+		if (s.g.skin < 0) continue;
+		s.skin.read(f.blocks[s.g.skin], f.typeOf(s.g.skin) == "BSDismemberSkinInstance");
+		s.sd.read(f.blocks[s.skin.data]);
+		for (size_t k = 0; k < s.skin.bones.size(); k++) {
+			std::string n = strName(f, s.skin.bones[k]);
+			s.slots.push_back(n);
+			if (s.skin.bones[k] < 0) continue;
+			see(n, s.skin.bones[k]);
+			// Bound: R * B * S2B = identity, so B = inverse(R) * inverse(S2B).
+			if (!bind.count(n)) bind[n] = s.sd.skinTransform.inverse() * s.sd.bones[k].skinToBone.inverse();
+		}
+		std::string list;
+		for (int e : s.g.av.extraData) if (auto [k, v] = stringExtra(f, e); isSmpBonesKey(k)) { list += v; s.hasList = true; }
+		for (size_t a = 0, b; (b = list.find(';', a)) != std::string::npos; a = b + 1)
+			if (size_t bar = list.find('|', a); bar < b && bar + 1 < b) parentOf[list.substr(a, bar - a)] = list.substr(bar + 1, b - bar - 1);
+		shapes.push_back(std::move(s));
+	}
+	// Nodes a list names that no skin has (an anchor Outfit Studio left out of every skin): placed by the NIF's tree.
+	std::map<int, int> parentNode;
+	for (size_t i = 0; i < f.blocks.size(); i++) {
+		if (!isNodeType(f.typeOf(i))) continue;
+		AVObject n;
+		Reader r(f.blocks[i].data(), f.blocks[i].size());
+		n.read(r, true);
+		for (int c : n.children) if (c >= 0) parentNode[c] = (int)i;
+	}
+	for (auto& [name, parent] : parentOf) {
+		if (nodeOf.count(name)) continue;
+		int node = findBlockByName(f, name, true);
+		if (node < 0) { printf("note: %s is in a list but not in the NIF: left out\n", name.c_str()); continue; }
+		see(name, node);
+		Transform t;
+		for (int b = node; b >= 0; b = parentNode.count(b) ? parentNode[b] : -1) {
+			AVObject n;
+			Reader r(f.blocks[b].data(), f.blocks[b].size());
+			n.read(r, true);
+			t = n.local * t;   // up to and with the root: the root's parent's space
+		}
+		bind[name] = t;
+	}
+	int changed = 0;
+	for (auto& s : shapes) {
+		std::set<std::string> has(s.slots.begin(), s.slots.end());
+		std::vector<std::string> added;
+		for (auto& n : order) {
+			if (has.count(n)) continue;
+			SkinData::Bone bone;
+			bone.skinToBone = bind[n].inverse() * s.sd.skinTransform.inverse();   // S2B = inverse(B) * inverse(R)
+			s.skin.bones.push_back(nodeOf[n]);
+			s.sd.bones.push_back(bone);
+			s.slots.push_back(n);
+			added.push_back(n);
+		}
+		const std::string name = strName(f, s.block);
+		if (added.empty()) { printf("%s: has every bone (%zu)\n", name.c_str(), s.slots.size()); continue; }
+		bool needList = s.hasList;
+		for (auto& n : added) needList |= parentOf.count(n) > 0;
+		if (needList) {
+			std::string fresh;
+			for (auto& n : s.slots) fresh += n + "|" + (parentOf.count(n) ? parentOf[n] : "") + ";";
+			std::vector<int32_t> kept;
+			for (int e : s.g.av.extraData) if (!isSmpBonesKey(stringExtra(f, e).first)) kept.push_back(e);
+			s.g.av.extraData = kept;   // the old pieces' blocks stay in the file, unreferenced
+			addSmpBones(f, s.g.av, fresh);
+			f.blocks[s.block] = s.g.write();
+		}
+		f.blocks[s.g.skin] = s.skin.write();
+		f.blocks[s.skin.data] = s.sd.write();
+		printf("%s: %zu bone(s) added, unweighted (%zu now)%s\n", name.c_str(), added.size(), s.slots.size(), needList ? ", SMP Bones written" : "");
+		changed++;
+	}
+	if (!changed && std::string(in) == out) { printf("nothing to add: %s left as it was\n", in); return 0; }
+	f.save(out);
+	printf("wrote %s (%d shape(s) changed, %zu bones in all)\n", out, changed, order.size());
+	return 0;
+}
+
 }
 
 int main(int argc, char** argv)
@@ -121,7 +221,11 @@ int main(int argc, char** argv)
 		try { return listMode(argv[2], argv[3], argv[4]); }
 		catch (const std::exception& e) { printf("error: %s\n", e.what()); return 1; }
 	}
-	if (argc < 4) { printf("usage: smprepair edited.nif reference.nif out.nif\n       smprepair --list in.nif skeleton.nif out.nif\n"); return 1; }
+	if (argc >= 4 && std::string(argv[1]) == "--all-bones") {
+		try { return allBonesMode(argv[2], argv[3]); }
+		catch (const std::exception& e) { printf("error: %s\n", e.what()); return 1; }
+	}
+	if (argc < 4) { printf("usage: smprepair edited.nif reference.nif out.nif\n       smprepair --list in.nif skeleton.nif out.nif\n       smprepair --all-bones in.nif out.nif\n"); return 1; }
 	try {
 		File f, ref;
 		f.load(argv[1]);

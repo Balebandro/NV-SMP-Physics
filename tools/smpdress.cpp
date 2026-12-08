@@ -38,6 +38,11 @@
 //                     gets its own templates from those two), and any points moved off the stroke
 //       --join          (after --painted) chains side by side (their paint touching, or within a link's length) are tied
 //                       together by the cloth's weft springs, so strips painted on one sheet move as one instead of tearing
+//   --merge file.xml  in.nif is an SMP NIF already: its own physics XML is kept at the top of the one written (bones,
+//                     shapes and colliders it declares are not declared again), its shapes' "SMP Bones" parents kept,
+//                     and its physics string pointed at the new XML
+//   --xml             write the XML (and the root's physics string) even with nothing above to simulate: colliders only,
+//                     or an empty <system> to fill in by hand
 //   --collide "Shape" a shape of the same NIF everything above collides with (repeatable)
 //   --proxy cell      the colliders collide through low-poly stand-ins hidden in the NIF (vertices merged in cells of
 //                     this many units, about 2-4): far cheaper for the physics to skin and test than the render meshes.
@@ -60,6 +65,7 @@
 // "SMP Bones" (every skin slot's bone and parent; New Vegas drops an item's own bone nodes on attach and the plugin
 // creates them from this list) and "HDT Skinned Mesh Physics Object" on the shape and the root.
 #include "nif.h"
+#include "smplist.h"
 #include <algorithm>
 #include <array>
 #include <bitset>
@@ -68,6 +74,8 @@
 #include <map>
 #include <numeric>
 #include <set>
+#include <iterator>
+#include <regex>
 #include <sstream>
 using namespace nif;
 
@@ -121,8 +129,10 @@ static std::string xmlEscape(const std::string& s)
 	return o;
 }
 
+// Replaces an entry of that name (an SMP NIF's own physics string; the old block stays in the file, unreferenced).
 static void addStringExtra(File& f, AVObject& av, const std::string& name, const std::string& value)
 {
+	av.extraData.erase(std::remove_if(av.extraData.begin(), av.extraData.end(), [&](int32_t e) { return e >= 0 && smplist::stringExtra(f, e).first == name; }), av.extraData.end());
 	Writer w;
 	w.u32(f.addString(name));
 	w.u32(f.addString(value));
@@ -133,6 +143,7 @@ static void addStringExtra(File& f, AVObject& av, const std::string& name, const
 // cannot read a NIF string of 2048 characters or more; the plugin joins the pieces).
 static void addSmpBones(File& f, AVObject& av, const std::string& list)
 {
+	av.extraData.erase(std::remove_if(av.extraData.begin(), av.extraData.end(), [&](int32_t e) { return e >= 0 && smplist::isSmpBonesKey(smplist::stringExtra(f, e).first); }), av.extraData.end());
 	size_t at = 0;
 	for (int piece = 1; at < list.size() || piece == 1; ++piece) {
 		size_t end = list.size();
@@ -1279,9 +1290,17 @@ static JobResult runJob(File& f, AVObject& root, const Job& job, const std::stri
 	printf(" )\n");
 	if (dism) si.parts = parts;
 
+	// A shape of an SMP NIF (smpdress --merge) has its own list: its physics bones keep the parents it gives them.
+	std::map<std::string, std::string> oldParent;
+	{
+		std::string old;
+		for (int e : geom.av.extraData) if (e >= 0) if (auto [k, v] = smplist::stringExtra(f, e); smplist::isSmpBonesKey(k)) old += v;
+		for (size_t a = 0, b; (b = old.find(';', a)) != std::string::npos; a = b + 1)
+			if (size_t bar = old.find('|', a); bar < b) oldParent[old.substr(a, bar - a)] = old.substr(bar + 1, b - bar - 1);
+	}
 	std::string smpBones;
 	for (size_t b = 0; b < boneNames.size(); b++) {
-		std::string parent = (int)b >= bodyBoneCount ? res.bones[b - bodyBoneCount].parent : "";
+		std::string parent = (int)b >= bodyBoneCount ? res.bones[b - bodyBoneCount].parent : oldParent.count(boneNames[b]) ? oldParent[boneNames[b]] : "";
 		smpBones += boneNames[b] + "|" + parent + ";";
 	}
 	addSmpBones(f, geom.av, smpBones);
@@ -1315,6 +1334,8 @@ int main(int argc, char** argv)
 	float clothMass = 0.02f, clothRestitution = 0.2f;   // --cloth-mass, --cloth-restitution
 	float clothDamping[2] = { 0.6f, 0.8f };  // --cloth-damping linear angular
 	int paintCount = 0;                      // painted chains over every --painted shape
+	bool writeXml = false;                   // --xml: the physics XML (and the root's physics string) with nothing to simulate
+	std::string mergeXml;                    // --merge file.xml: an SMP NIF's own physics XML, kept in the one written
 	auto fmtNum = [](float v) { char b[32]; snprintf(b, sizeof b, "%g", v); return std::string(b); };
 	// The cloth links' angular limits (x, y swing; z twist), scaled by --bend and kept under 1.5 rad (the twist under
 	// 0.5: more lets the top row turn and the cloth slide sideways off the shoulder), and their springs back toward the
@@ -1384,11 +1405,42 @@ int main(int argc, char** argv)
 			if (eq == std::string::npos) { printf("--detach wants \"Bone=Target\"\n"); return 1; }
 			cur().detach.push_back({ s.substr(0, eq), s.substr(eq + 1) });
 		}
+		else if (a == "--xml") writeXml = true;
+		else if (a == "--merge") { need(1); mergeXml = argv[++i]; }
 		else { printf("unknown option %s\n", a.c_str()); return 1; }
 	}
+	// --merge: what is inside the existing XML's <system>, and the bone and shape names it declares (not declared again).
+	std::string mergedBody, mergedShapes;
+	std::set<std::string> mergedNames;
+	if (!mergeXml.empty()) {
+		std::ifstream in(mergeXml, std::ios::binary);
+		if (!in) { printf("cannot read %s\n", mergeXml.c_str()); return 1; }
+		std::string text((std::istreambuf_iterator<char>(in)), {});
+		size_t open = text.find("<system"), close = text.rfind("</system>");
+		open = open == std::string::npos ? open : text.find('>', open);
+		if (open == std::string::npos || close == std::string::npos || close < open) { printf("no <system> in %s\n", mergeXml.c_str()); return 1; }
+		if (text[open - 1] != '/') mergedBody = text.substr(open + 1, close - open - 1);
+		std::regex re("<(bone|per-vertex-shape|per-triangle-shape)\\b[^>]*\\bname\\s*=\\s*\"([^\"]+)\"");
+		for (std::sregex_iterator it(mergedBody.begin(), mergedBody.end(), re), end; it != end; ++it) mergedNames.insert((*it)[1].str() + "|" + (*it)[2].str());
+		// Its collision shapes go to the end, after every bone (ours too): the plugin makes each of a shape's skin bones
+		// when it reads the shape, so a bone declared later (a new chain's, now also in that shape's skin through
+		// smprepair --all-bones) would be made kinematic there and its own declaration skipped.
+		for (const char* tag : { "per-vertex-shape", "per-triangle-shape" })
+			for (size_t at = 0; (at = mergedBody.find(std::string("<") + tag, at)) != std::string::npos;) {
+				size_t gt = mergedBody.find('>', at);
+				if (gt == std::string::npos) break;
+				size_t end = mergedBody[gt - 1] == '/' ? gt + 1 : mergedBody.find(std::string("</") + tag + ">", gt);
+				if (end == std::string::npos) break;
+				if (mergedBody[gt - 1] != '/') end += strlen(tag) + 3;
+				size_t from = mergedBody.find_last_not_of(" \t", at - 1) + 1;   // with its indent
+				mergedShapes += mergedBody.substr(from, end - from) + "\n";
+				mergedBody.erase(from, end - from);
+				at = from;
+			}
+	}
 	// Only --proxy and --collide: add the stand-ins to a NIF that already has its physics (its XML is left as it is).
-	const bool proxyOnly = jobs.empty() && proxyCell > 0 && !colliders.empty();
-	if (jobs.empty() && !proxyOnly) { printf("nothing to do: give --cloth, --chains and/or --painted (or --proxy with --collide)\n"); return 1; }
+	const bool proxyOnly = jobs.empty() && proxyCell > 0 && !colliders.empty() && !writeXml && mergeXml.empty();
+	if (jobs.empty() && !proxyOnly && !writeXml && mergeXml.empty()) { printf("nothing to do: give --cloth, --chains and/or --painted (or --proxy with --collide, or --xml)\n"); return 1; }
 	const std::string physicsPath = argv[3], xmlOut = argv[4];
 	try {
 		File f;
@@ -1489,9 +1541,19 @@ int main(int argc, char** argv)
 		line("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
 		line("<!-- Generated by smpdress (NV SMP Physics): cloth grids in the style of FSMP's cloak pattern, rope chains with rigid pieces. -->");
 		line("<system>");
+		if (!mergeXml.empty()) {
+			// The NIF's own physics first, as it was (its templates are read before ours, so ours do not change it).
+			line("\t<!-- Kept from " + xmlEscape(mergeXml.substr(mergeXml.find_last_of("/\\") + 1)) + " (smpdress merge): the NIF's own physics. -->");
+			x += mergedBody;
+			line("");
+			line("\t<!-- Added by smpdress. The default bone template made kinematic again (the kept part may have changed it). -->");
+			line("\t<bone-default>");
+			line("\t\t<mass>0</mass>");
+			line("\t</bone-default>");
+		}
 		line("");
 		line("\t<!-- Body bones: kinematic (no template, mass 0), animation driven. -->");
-		for (auto& b : kinematic) line("\t<bone name=\"" + xmlEscape(b) + "\"/>");
+		for (auto& b : kinematic) if (!mergedNames.count("bone|" + b)) line("\t<bone name=\"" + xmlEscape(b) + "\"/>");
 		line("");
 		line("\t<bone-default name=\"anchor\">");
 		line("\t\t<restitution>1</restitution>");
@@ -1681,6 +1743,7 @@ int main(int argc, char** argv)
 		line("\t     on the body and do not collide (threshold 1), or the contacts would shove them out into a lump. Rigid");
 		line("\t     pieces on rope ends knock against each other through their bones' boxes (above), not here. -->");
 		for (auto& r : results) {
+			if (mergedNames.count("per-vertex-shape|" + r.shape)) { printf("note: %s collides in the merged XML already: its entry kept, none added\n", r.shape.c_str()); continue; }
 			line("\t<per-vertex-shape name=\"" + xmlEscape(r.shape) + "\">");
 			line("\t\t<margin>" + fmtNum(clothMargin) + "</margin>");
 			line("\t\t<tag>cloth</tag>");
@@ -1692,6 +1755,7 @@ int main(int argc, char** argv)
 			line("\t</per-vertex-shape>");
 		}
 		for (auto& c : colliderShapes) {
+			if (mergedNames.count("per-triangle-shape|" + c)) { printf("note: %s is a collider in the merged XML already: its entry kept, none added\n", c.c_str()); continue; }
 			line("\t<per-triangle-shape name=\"" + xmlEscape(c) + "\">");
 			line("\t\t<margin>" + fmtNum(bodyMargin) + "</margin>");
 			line("\t\t<penetration>" + fmtNum(penetration) + "</penetration>");
@@ -1700,6 +1764,7 @@ int main(int argc, char** argv)
 			for (auto& b : collideSkip) line("\t\t<weight-threshold bone=\"" + xmlEscape(b) + "\">1</weight-threshold>");
 			line("\t</per-triangle-shape>");
 		}
+		if (!mergedShapes.empty()) { line(""); line("\t<!-- Kept collision shapes, after every bone. -->"); x += mergedShapes; }
 		line("</system>");
 		std::ofstream xo(xmlOut, std::ios::binary);
 		if (!xo) throw std::runtime_error("cannot write " + xmlOut);

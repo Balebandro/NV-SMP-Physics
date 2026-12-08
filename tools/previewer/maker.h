@@ -98,6 +98,7 @@ namespace maker
 		int mode = Outfit;
 		std::string source;                 // the NIF the shapes were read from
 		bool sourceHasPhysics = false;
+		std::string mergeXml;               // (2026-12-08 user) an SMP source not made here: its own XML, kept in the build (smpdress --merge)
 		std::vector<ShapeRow> shapes;
 		std::vector<std::string> skeleton;  // anchors to pick from
 		char physics[512] = "";
@@ -239,6 +240,7 @@ namespace maker
 	static std::string OutXml() { return (fs::path(gM.outDir) / gM.physics).string(); }
 	static std::string OutNif() { return (fs::path(OutXml()).parent_path() / fs::path(gM.source).filename()).string(); }
 
+	static std::string RecipeOf(const std::string& xml);
 	// The shapes and bones of the NIF open in the previewer.
 	static void Capture()
 	{
@@ -247,6 +249,12 @@ namespace maker
 		if (gItem.nifPath != gM.source) { gM.chains.clear(); gM.selected = -1; gM.point = -1; gM.masks.clear(); gM.undo.clear(); gM.redo.clear(); gM.edits.clear(); }   // another NIF: its chains, masks, history and kept edits go
 		gM.source = gItem.nifPath;
 		gM.sourceHasPhysics = !gItem.scene.physicsFile.empty();
+		gM.mergeXml.clear();
+		if (gM.sourceHasPhysics && RecipeOf(gItem.xmlPath).empty()) {
+			std::error_code ec;
+			if (fs::is_regular_file(gItem.xmlPath, ec)) gM.mergeXml = gItem.xmlPath;
+			else AddLog(3, "its physics XML is not a loose file (in an archive, or missing): a build will not keep it");
+		}
 		for (auto& s : gItem.shapes) {
 			auto* g = s.info.geometry;
 			ShapeRow r;
@@ -267,7 +275,7 @@ namespace maker
 		}
 		gM.skeleton.clear();
 		for (auto& [name, node] : gItem.scene.skeleton.bones) gM.skeleton.push_back(name);
-		if (!gM.physics[0] || old.empty()) Copy(gM.physics, sizeof gM.physics, DefaultPhysicsPath(gM.source));
+		if (!gM.physics[0] || old.empty()) Copy(gM.physics, sizeof gM.physics, gM.mergeXml.empty() ? DefaultPhysicsPath(gM.source) : gItem.scene.physicsFile);
 		if (!gM.outDir[0] || old.empty()) Copy(gM.outDir, sizeof gM.outDir, (fs::path(gM.source).parent_path() / "SMP output").string());
 	}
 
@@ -527,6 +535,7 @@ namespace maker
 	}
 
 	static int ShapeIndex(const std::string& name);
+	static bool SamePath(const std::string& a, const std::string& b);
 	static void SyncTwins(PaintChain& c, const ShapeDraw& s);
 	static void BuildOutfit()
 	{
@@ -586,21 +595,25 @@ namespace maker
 			for (auto& c : colliders) { a.push_back("--collide"); a.push_back(c); }
 			for (auto& b : gM.collideSkip) { a.push_back("--collide-skip"); a.push_back(b); }
 			if (gM.proxy && !colliders.empty()) { a.push_back("--proxy"); a.push_back(Num(gM.proxyCell)); }
-			if (!jobs && !(gM.proxy && !colliders.empty())) { AddLog(4, "nothing to do: paint a chain, or give a shape the role Cloth or Chains (or colliders with proxies on)"); return; }
-			if (jobs) {
-				a.insert(a.end(), { "--cloth-margin", Num(gM.clothMargin), "--body-margin", Num(gM.bodyMargin), "--penetration", Num(gM.penetration),
-					"--bend", Num(gM.bend), "--stiffness", Num(gM.stiffness), "--cloth-friction", Num(gM.friction), "--cloth-mass", Num(gM.mass),
-					"--cloth-restitution", Num(gM.restitution), "--cloth-damping", Num(gM.dampL), Num(gM.dampA) });
-				if (!gM.weft) a.push_back("--no-weft");
+			// (2026-12-08 user) Nothing painted still builds: an XML with only the colliders, or an empty one to fill in.
+			if (!jobs) a.push_back("--xml");
+			// An SMP NIF made elsewhere: its own XML kept, what is painted here added to it.
+			if (!gM.mergeXml.empty()) {
+				if (SamePath(gM.mergeXml, xml)) { AddLog(4, "the output XML would replace the XML it adds to: pick another output folder"); return; }
+				a.insert(a.end(), { "--merge", gM.mergeXml });
 			}
+			a.insert(a.end(), { "--cloth-margin", Num(gM.clothMargin), "--body-margin", Num(gM.bodyMargin), "--penetration", Num(gM.penetration),
+				"--bend", Num(gM.bend), "--stiffness", Num(gM.stiffness), "--cloth-friction", Num(gM.friction), "--cloth-mass", Num(gM.mass),
+				"--cloth-restitution", Num(gM.restitution), "--cloth-damping", Num(gM.dampL), Num(gM.dampA) });
+			if (!gM.weft) a.push_back("--no-weft");
 		}
 		std::error_code ec;
 		fs::create_directories(fs::path(nif).parent_path(), ec);
 		fs::create_directories(fs::path(xml).parent_path(), ec);
 		Backup(nif);
-		if (gM.mode == Coat || jobs) Backup(xml);
+		Backup(xml);
 		gM.replay.clear(); gM.replaying = false;
-		Run(gM.mode == Coat ? "smpify.exe" : "smpdress.exe", a, nif, (gM.mode == Coat || jobs) ? xml + ".smprecipe" : std::string());
+		Run(gM.mode == Coat ? "smpify.exe" : "smpdress.exe", a, nif, xml + ".smprecipe");
 		gM.replayAfterBuild = gM.running;   // (Run could not start it: nothing to redo)
 	}
 
@@ -770,6 +783,14 @@ namespace maker
 		if (nif.empty() || skeleton.empty()) { AddLog(4, "the NIF and the game's skeleton.nif are both needed"); return; }
 		Backup(nif);
 		Run("smprepair.exe", { "--list", nif, skeleton, nif }, nif, {});
+	}
+
+	// (2026-12-08 user, for Blender / 3ds Max) Every bone of the NIF in every skinned shape's skin, unweighted where new.
+	static void AddAllBones(const std::string& nif)
+	{
+		if (nif.empty()) { AddLog(4, "pick the NIF"); return; }
+		Backup(nif);
+		Run("smprepair.exe", { "--all-bones", nif, nif }, nif, {});
 	}
 
 	static void BuildRepair()
@@ -1135,6 +1156,138 @@ namespace maker
 			SetPaint(c, v, grow ? p + (1 - p) * f : p * (1 - f));
 		}
 		SyncTwins(c, s);
+	}
+
+	// (2026-12-08 user, from Discord: a left / right pair painted twice by hand never matches) Chain i copied to the other
+	// side of the body, x flipped (the NIF's x is left / right, y the front). Its stroke and moved points land on the
+	// nearest vertices there, on the shape that lies best under the flipped stroke (separate left and right pieces work
+	// too); its paint is taken over vertex by vertex; what it hangs from swaps L / R. Logs how far from symmetric the mesh
+	// is there. Returns the copy's index, -1 when there is none.
+	static V3 Flip(V3 p) { return V3(-p.x, p.y, p.z); }
+	static int NearestVertex(const ShapeDraw& s, V3 p, float& d2)
+	{
+		int best = -1;
+		d2 = 1e30f;
+		for (int v = 0; v < (int)s.verts.size(); v++) { V3 d = VertexAt(s, v) - p; float e = Dot(d, d); if (e < d2) { d2 = e; best = v; } }
+		return best;
+	}
+	static std::string MirrorBoneName(const std::string& n)
+	{
+		static const std::pair<const char*, const char*> kSides[] = { { " L ", " R " }, { " R ", " L " }, { "Left", "Right" }, { "Right", "Left" },
+			{ "left", "right" }, { "right", "left" }, { "_L_", "_R_" }, { "_R_", "_L_" } };
+		for (auto& [a, b] : kSides)
+			if (size_t at = n.find(a); at != std::string::npos) return n.substr(0, at) + b + n.substr(at + strlen(a));
+		static const std::pair<const char*, const char*> kEnds[] = { { " L", " R" }, { " R", " L" }, { "_L", "_R" }, { "_R", "_L" } };
+		for (auto& [a, b] : kEnds)
+			if (n.size() > 2 && n.compare(n.size() - 2, 2, a) == 0) return n.substr(0, n.size() - 2) + b;
+		return n;
+	}
+	static int MirrorChain(int i)
+	{
+		const PaintChain& c = gM.chains[i];
+		const int si = ShapeIndex(c.shape);
+		if (si < 0 || c.path.size() < 2) { AddLog(4, "mirror: the chain's shape is gone or its stroke is empty"); return -1; }
+		const ShapeDraw& s = gItem.shapes[si];
+		// The shape under the flipped stroke: the least mean distance from it (the chain's own shape on a tie).
+		int ti = si;
+		float bestMean = 1e30f;
+		for (int k = 0; k < (int)gItem.shapes.size(); k++) {
+			if (gItem.shapes[k].verts.empty()) continue;
+			float sum = 0, d2;
+			for (int v : c.path) { NearestVertex(gItem.shapes[k], Flip(VertexAt(s, v)), d2); sum += std::sqrt(d2); }
+			float mean = sum / c.path.size();
+			if (mean < bestMean - 1e-4f || (k == si && mean <= bestMean + 1e-4f)) { bestMean = mean; ti = k; }
+		}
+		const ShapeDraw& t = gItem.shapes[ti];
+		PaintChain m = c;
+		m.shape = t.info.geometry->m_name ? t.info.geometry->m_name : "";
+		m.hidden = false;
+		// The stroke: each vertex's flipped spot, its nearest vertex there.
+		m.path.clear();
+		float worst = 0, d2;
+		for (int v : c.path) {
+			int w = NearestVertex(t, Flip(VertexAt(s, v)), d2);
+			worst = std::max(worst, std::sqrt(d2));
+			if (m.path.empty() || m.path.back() != w) m.path.push_back(w);
+		}
+		if (m.path.size() < 2) { AddLog(4, "mirror: the flipped stroke collapses onto one vertex"); return -1; }
+		if (ti == si && m.path.front() == c.path.front() && m.path.back() == c.path.back()) {
+			AddLog(4, "mirror: chain " + std::to_string(i + 1) + " lies on the middle of the body; its mirror is itself");
+			return -1;
+		}
+		// The paint: every vertex of the other side near the flipped paint takes the paint of its own flipped spot's nearest
+		// vertex (pulled from the other side, so a denser mesh there gets no holes). Searches only around the paint.
+		const float margin = 2.0f;
+		V3 lo(1e30f, 1e30f, 1e30f), hi(-1e30f, -1e30f, -1e30f);
+		for (auto& [v, p] : c.paint) {
+			V3 q = VertexAt(s, v);
+			lo = V3(std::min(lo.x, q.x), std::min(lo.y, q.y), std::min(lo.z, q.z));
+			hi = V3(std::max(hi.x, q.x), std::max(hi.y, q.y), std::max(hi.z, q.z));
+		}
+		auto inBox = [&](V3 q) { return q.x >= lo.x - margin && q.x <= hi.x + margin && q.y >= lo.y - margin && q.y <= hi.y + margin && q.z >= lo.z - margin && q.z <= hi.z + margin; };
+		std::vector<int> around;   // the chain's shape's vertices around its paint
+		for (int v = 0; v < (int)s.verts.size(); v++) if (inBox(VertexAt(s, v))) around.push_back(v);
+		m.paint.clear();
+		for (int w = 0; w < (int)t.verts.size(); w++) {
+			V3 q = Flip(VertexAt(t, w));
+			if (!inBox(q)) continue;
+			int best = -1;
+			float bd = margin * margin;
+			for (int v : around) { V3 d = VertexAt(s, v) - q; float e = Dot(d, d); if (e <= bd) { bd = e; best = v; } }
+			if (best >= 0) if (float p = PaintAt(c, best); p > 0) SetPaint(m, w, p);
+		}
+		SyncTwins(m, t);
+		// The bones: every one where the chain's is, flipped exactly (as moved points, in the other shape's skin space), not
+		// laid again along the snapped stroke: the mesh is rarely symmetric, the bones then still are.
+		m.points.clear();
+		{
+			const RE::NiTransform toSkin = SkinToWorld(t).Invert();
+			auto bones = PlannedBones(s, c);
+			for (int k = 0; k < (int)bones.size(); k++) {
+				V3 w = Flip(bones[k]);
+				m.points[k] = V3(toSkin * RE::NiPoint3{ w.x, w.y, w.z });
+			}
+		}
+		const std::string anchor = MirrorBoneName(c.anchor);
+		const bool known = std::find(gM.skeleton.begin(), gM.skeleton.end(), anchor) != gM.skeleton.end();
+		if (anchor != c.anchor && known) m.anchor = anchor;
+		const std::string unknown = anchor != c.anchor && !known ? " (" + anchor + " is not in the skeleton, kept)" : "";
+		const int copied = (int)c.paint.size();
+		gM.chains.insert(gM.chains.begin() + i + 1, m);   // c is not used past here: the insert may move it
+		char b[512];
+		snprintf(b, sizeof b, "chain %d mirrored as chain %d on %s: hangs from %s%s; %zu painted vertices (the chain has %d); bones placed exactly; the mesh there is off symmetric by up to %.2f units%s",
+			i + 1, i + 2, m.shape.c_str(), m.anchor.c_str(), unknown.c_str(), m.paint.size(), copied, worst, worst > 1.0f ? " (check the copy's paint)" : "");
+		AddLog(worst > 1.0f || !unknown.empty() ? 3 : 2, b);
+		return i + 1;
+	}
+
+	// --mirror-test (testing): chain 1 mirrored, then the copy mirrored back; logs how much of the round trip lands where it
+	// began, then undoes the round trip (chain 1 and its copy stay).
+	static void MirrorTest()
+	{
+		if (gM.chains.empty()) { AddLog(4, "mirror test: no chain"); return; }
+		const PaintChain orig = gM.chains[0];
+		PushUndo();
+		if (MirrorChain(0) < 0) return;
+		PushUndo();   // undone below: the round trip goes, chain 1 and its copy stay for the screenshots
+		if (MirrorChain(1) < 0) return;
+		const PaintChain& back = gM.chains[2];
+		int same = 0;
+		float diff = 0;
+		for (auto& [v, p] : orig.paint) { if (back.paint.count(v)) same++; diff += std::fabs(p - PaintAt(back, v)); }
+		float moved = -1;   // the bones back where they began: 0 expected
+		if (int a = ShapeIndex(orig.shape), z = ShapeIndex(back.shape); a >= 0 && z >= 0) {
+			auto b0 = PlannedBones(gItem.shapes[a], orig), b1 = PlannedBones(gItem.shapes[z], back);
+			for (size_t k = 0; k < b0.size() && k < b1.size(); k++) { V3 d = b1[k] - b0[k]; moved = std::max(moved, std::sqrt(Dot(d, d))); }
+		}
+		char b[512];
+		snprintf(b, sizeof b, "mirror test: round trip on %s (began on %s): stroke ends %s, %d of %zu painted vertices back (%zu now), paint off by %.2f in all, bones off by %.3f, anchor %s -> %s -> %s",
+			back.shape.c_str(), orig.shape.c_str(), back.path.front() == orig.path.front() && back.path.back() == orig.path.back() ? "back" : "moved",
+			same, orig.paint.size(), back.paint.size(), diff, moved, orig.anchor.c_str(), gM.chains[1].anchor.c_str(), back.anchor.c_str());
+		AddLog(2, b);
+		Undo();
+		snprintf(b, sizeof b, "mirror test, undone: %zu chain(s)", gM.chains.size());
+		AddLog(2, b);
 	}
 
 	// --weights-test (testing): on the first chain, smoothing three times, then growing and fading at point 2, each
@@ -1706,6 +1859,16 @@ namespace maker
 					}
 				}
 				Help("Grow: more of the mesh around the point follows the chain (vertices not painted yet are taken in). Fade: less of it does, blending back into the mesh's own weights.");
+				ImGui::BeginDisabled(si < 0);
+				if (ImGui::Button("Mirror chain")) {
+					PushUndo();
+					if (int k = MirrorChain((int)i); k >= 0) { gM.selected = k; gM.point = -1; }
+					else gM.undo.pop_back();   // nothing changed
+					ImGui::EndDisabled(); ImGui::Unindent(); ImGui::PopID(); break;   // the list changed
+				}
+				ImGui::EndDisabled();
+				Help("Copies this chain to the other side of the body (left <-> right): its stroke, paint, moved points, links, stiffness and weight, and what it hangs from with L / R swapped. It goes on whichever shape is there (a separate left / right piece too). Its bones are an exact mirror of this chain's (they count as moved points: changing its Links lays them along its stroke again); its paint follows the nearest vertices, so the log says how far the mesh is from symmetric there. Touch the copy up like any chain. Ctrl+Z undoes it.");
+				ImGui::SameLine();
 				if (ImGui::Button("Delete chain")) { PushUndo(); gM.chains.erase(gM.chains.begin() + i); gM.selected = -1; ImGui::Unindent(); ImGui::PopID(); break; }
 				ImGui::Unindent();
 			}
@@ -1770,8 +1933,8 @@ namespace maker
 		Help("Where the physics XML will be in the game, relative to Data (e.g. Meshes\\Armor\\MyOutfit\\outfit_smp.xml). The NIF names it, so it must match where you install it, or the game logs \"physics file not found\".");
 		PathRow("Output folder", gM.outDir, sizeof gM.outDir, true, "A folder laid out as Data: the NIF and XML go in its Meshes\\... folder. Pick an empty mod folder in MO2's mods to install it straight away.");
 		ImGui::TextDisabled("NIF: %s", OutNif().c_str());
-		if (gM.mode == Coat || !gM.chains.empty() || std::any_of(gM.shapes.begin(), gM.shapes.end(), [](const ShapeRow& s) { return s.role == Cloth || s.role == Chains; }))
-			ImGui::TextDisabled("XML: %s", OutXml().c_str());
+		ImGui::TextDisabled("XML: %s", OutXml().c_str());
+		if (!gM.mergeXml.empty()) ImGui::TextDisabled("Keeps: %s", gM.mergeXml.c_str());
 		if (fs::exists(OutXml())) ImGui::TextColored(ImVec4(1, 0.8f, 0.4f, 1), "The XML exists: building replaces it (the old one is kept as .bak),\nincluding values tuned in Bone values.");
 	}
 
@@ -1866,7 +2029,9 @@ namespace maker
 					if (ImGui::Button("Edit its chains")) LoadRecipe(recipe);
 					Help("Loads its recipe: the original NIF opens with the chains, their points and the settings; Build makes the SMP version again (the old one kept as .bak).");
 				} else
-					ImGui::TextColored(ImVec4(1, 0.8f, 0.4f, 1), "This NIF already has SMP physics, not made in the Maker (no recipe beside\nits XML). Build from the original armour; collision proxies can be added\nfrom the Shapes list in the main window.");
+					ImGui::TextColored(ImVec4(1, 0.8f, 0.4f, 1), gM.mergeXml.empty()
+						? "This NIF already has SMP physics, not made in the Maker, but its XML is not a\nloose file (in an archive?): a build would not keep it. Extract it first."
+						: "This NIF already has SMP physics, not made in the Maker: a build keeps its\nXML and adds what you paint here.");
 			}
 		}
 
@@ -1897,6 +2062,13 @@ namespace maker
 				ImGui::BeginDisabled(gM.running);
 				if (ImGui::Button("Add SMP Bones list", ImVec2(180, 0))) AddBoneLists(gM.listNif, gM.listSkeleton);
 				ImGui::EndDisabled();
+
+				ImGui::SeparatorText("Every bone in every shape");
+				ImGui::TextWrapped("For editing in Blender or 3ds Max: puts every bone of the NIF (each shape's skin bones, the anchors and links among them) into every skinned shape's skin, unweighted where it is new, so each mesh carries the whole armature. Uses the NIF above. smprepair --all-bones.");
+				ImGui::BeginDisabled(gM.running);
+				if (ImGui::Button("Add every bone to every shape", ImVec2(240, 0))) AddAllBones(gM.listNif);
+				ImGui::EndDisabled();
+				Help("The NIF is rewritten (the old one kept as .bak). \"SMP Bones\" lists get the new slots. Outfit Studio drops unweighted bones again when it saves.");
 				ImGui::EndTabItem();
 			}
 			ImGui::EndTabBar();
