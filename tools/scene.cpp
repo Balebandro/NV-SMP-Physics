@@ -275,6 +275,15 @@ namespace
 			for (auto& b : p.boneIndices) if (nb && b >= nb) b = 0;
 			for (auto& b : p.bones) if (b >= si.bones.size()) b = 0;
 			for (auto& m : p.vertexMap) if (m >= gd.vertices.size()) m = 0;
+			// (2026-12-08, Physically Based Apparel's BishopSuitM.nif) Weights cut to 4 bones a vertex without being
+			// summed back to 1 (0.95): skinned in world space, such a vertex is pulled toward the world origin by the
+			// missing part, a spike growing as the actor walks off; the game skins near the camera, where it does not
+			// show. Each vertex's weights scaled to sum to 1.
+			for (size_t v = 0; v < nv; v++) {
+				float s = 0;
+				for (uint16_t k = 0; k < per; k++) s += p.weights[v * per + k];
+				if (s > 1e-6f && std::fabs(s - 1) > 1e-4f) for (uint16_t k = 0; k < per; k++) p.weights[v * per + k] /= s;
+			}
 			p.numWeightsPerVertex = per;
 			uint8_t* rec = part->parts + i * 0x2C;
 			auto copy16 = [](const std::vector<uint16_t>& v) { auto* a = (uint16_t*)malloc(v.size() * 2 + 2); memcpy(a, v.data(), v.size() * 2); return a; };
