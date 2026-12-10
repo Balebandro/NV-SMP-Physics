@@ -12,12 +12,20 @@
 //   <angularLowerLimit .../><angularUpperLimit .../><angularDamping .../></generic-constraint>
 // (the plugin reads a constraint's own values over its template's, as FSMP does, and ignores the smp- attributes,
 // which keep the chain's slider values for the next time the file is read).
+//
+// Margin taper (2026-12-09 user): a cloth shape's (per-vertex-shape) margin raised from the file's pushes the chains'
+// lower bones out first: the shape keeps the file's margin and each chain bone gets a <margin-multiplier> (the plugin
+// skins it per vertex, so it blends across the weights). The extra margin on a bone is extra * (s^2 + (1 - s^2) t^2),
+// t its place down its chain (0 at the top, 1 at the bottom), s how far the slider is toward its end (1: every chain
+// bone has it all, as a plain margin). Written <margin smp-margin="M">m0</margin> and
+// <margin-multiplier smp-taper="1">..</margin-multiplier> (the plugin ignores the attributes; they keep the slider).
 #pragma once
 
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -126,6 +134,18 @@ namespace xmledit
 		bool HasSounds() const { return !files[0].empty() || !files[1].empty(); }
 	};
 
+	// Which bones a shape's vertices are weighted to (lower-case names); unset, or a shape it does not know: every bone.
+	inline std::function<bool(const std::string& shape, const std::string& bone)> gShapeHasBone;
+
+	// A cloth shape's margin (see Margin taper above).
+	struct Taper
+	{
+		std::string shape;
+		int slot = -1;                    // the margin's slot: its value is the slider's (smp-margin when the file has it)
+		float fileMargin = 0;             // the number in the element (the margin the shape keeps)
+		size_t start = 0, end = 0;        // the whole <margin ..>..</margin> element
+	};
+
 	struct Doc
 	{
 		std::string text;         // the file as read
@@ -134,6 +154,9 @@ namespace xmledit
 		std::vector<Chain> chains;
 		std::vector<TagShape> shapes;
 		std::vector<SoundBone> sounds;
+		std::vector<Taper> tapers;
+		std::vector<std::pair<size_t, size_t>> taperMultipliers;   // the smp-taper <margin-multiplier> elements in the text
+		std::map<std::string, std::pair<size_t, size_t>> boneTags; // <bone> elements by name: where each starts, its start tag's '>'
 		int version = 0;          // counts the files parsed (the master sliders start again at the middle for each)
 
 		bool Edited() const
@@ -363,11 +386,62 @@ namespace xmledit
 		{
 			struct Edit { size_t at, len; std::string with; };
 			std::vector<Edit> edits;
-			for (auto& s : slots) {
+			for (size_t k = 0; k < slots.size(); k++) {
+				auto& s = slots[k];
 				if (s.value == s.original) continue;
+				bool taper = false;   // written whole below
+				for (auto& t : tapers) taper |= t.slot == (int)k;
+				if (taper) continue;
 				char b[32];
 				snprintf(b, sizeof b, "%g", s.value);
 				edits.push_back({ s.at, s.len, b });
+			}
+			// Children added to <bone> elements (by their start tag's '>'): a removed constraint's mass, the margin taper.
+			std::map<size_t, std::string> boneExtra;
+			// The margin taper: when any cloth margin changed, every taper is written afresh (see the top of the file).
+			bool taperEdited = false;
+			for (auto& t : tapers) taperEdited |= slots[t.slot].value != slots[t.slot].original;
+			if (taperEdited) {
+				for (auto& [a, e] : taperMultipliers) edits.push_back({ a, e - a, "" });
+				std::map<std::string, float> ratio;   // bone -> margin multiplier
+				for (auto& t : tapers) {
+					const float m = slots[t.slot].value, m0 = t.fileMargin;
+					const bool taper = m > m0 && m0 > 0;
+					char b[96];
+					if (taper) snprintf(b, sizeof b, "<margin smp-margin=\"%g\">%g</margin>", m, m0);
+					else snprintf(b, sizeof b, "<margin>%g</margin>", m);
+					edits.push_back({ t.start, t.end - t.start, b });
+					if (!taper) continue;
+					const float hi = m0 > 5 ? m0 * 2 : 5;   // the slider's end (Range)
+					const float s = std::clamp((m - m0) / std::max(hi - m0, 1e-3f), 0.0f, 1.0f), s2 = s * s;
+					for (auto& c : chains) {
+						// Each bone's place down its chain: a top (a bodyB hanging from nothing) 0, each bodyA one below its bodyB.
+						std::map<std::string, int> depth;
+						for (auto& l : c.links) depth.emplace(l.bodyB, 0);
+						for (auto& l : c.links) depth.erase(l.bodyA);
+						for (size_t pass = 0; pass < c.links.size(); pass++)
+							for (auto& l : c.links) {
+								auto p = depth.find(l.bodyB);
+								if (p != depth.end() && !depth.count(l.bodyA)) depth[l.bodyA] = p->second + 1;
+							}
+						int deepest = 0;
+						for (auto& [n, d] : depth) deepest = std::max(deepest, d);
+						if (!deepest) continue;
+						for (auto& [n, d] : depth) {
+							if (gShapeHasBone && !gShapeHasBone(t.shape, n)) continue;
+							const float u = (float)d / deepest, g = s2 + (1 - s2) * u * u;
+							float& r = ratio[n];
+							r = std::max(r, (m0 + (m - m0) * g) / m0);
+						}
+					}
+				}
+				for (auto& [n, r] : ratio) {
+					auto it = boneTags.find(n);
+					if (it == boneTags.end() || r <= 1.0001f) continue;
+					char b[96];
+					snprintf(b, sizeof b, "<margin-multiplier smp-taper=\"1\">%.4g</margin-multiplier>", r);
+					boneExtra[it->second.second] += b;
+				}
 			}
 			// A chain is written afresh whenever it or its templates changed (its values follow the templates').
 			for (auto& c : chains) {
@@ -384,10 +458,7 @@ namespace xmledit
 						std::string was = text.substr(l.start, l.end - l.start);
 						for (size_t p; (p = was.find("--")) != std::string::npos;) was.replace(p, 2, "- -");
 						edits.push_back({ l.start, l.end - l.start, "<!-- removed in the previewer: " + was + " -->" });
-						if (l.boneAt != std::string::npos) {
-							if (text[l.boneTagEnd - 1] == '/') edits.push_back({ l.boneTagEnd - 1, 2, "><mass>0</mass></bone>" });
-							else edits.push_back({ l.boneTagEnd + 1, 0, "<mass>0</mass>" });
-						}
+						if (l.boneAt != std::string::npos) boneExtra[l.boneTagEnd] += "<mass>0</mass>";
 					} else if (rewrite)
 						edits.push_back({ l.start, l.end - l.start, LinkElement(l) });
 				}
@@ -406,9 +477,18 @@ namespace xmledit
 				const std::string lines = SoundLines(s);
 				for (auto& [a, e] : s.lines) edits.push_back({ a, e - a, "" });
 				if (lines.empty()) continue;
-				if (s.selfClosing) edits.push_back({ s.tagEnd - 1, 2, ">" + nl + lines + s.boneIndent + "</bone>" });
+				if (s.selfClosing) {
+					std::string extra;   // this bone's added children go in the same edit
+					auto x = boneExtra.find(s.tagEnd);
+					if (x != boneExtra.end()) { extra = x->second; boneExtra.erase(x); }
+					edits.push_back({ s.tagEnd - 1, 2, ">" + extra + nl + lines + s.boneIndent + "</bone>" });
+				}
 				else if (!s.lines.empty() || !s.inlineEnd) edits.push_back({ s.insertAt, 0, lines });
 				else edits.push_back({ s.endAt, 0, nl + lines + s.boneIndent });
+			}
+			for (auto& [tagEnd, extra] : boneExtra) {
+				if (text[tagEnd - 1] == '/') edits.push_back({ tagEnd - 1, 2, ">" + extra + "</bone>" });
+				else edits.push_back({ tagEnd + 1, 0, extra });
 			}
 			// By place; an insertion before a removal at the same place.
 			std::sort(edits.begin(), edits.end(), [](const Edit& a, const Edit& b) { return a.at != b.at ? a.at < b.at : a.len < b.len; });
@@ -454,6 +534,7 @@ namespace xmledit
 				if (!n.empty() && !inComment(b)) bones.emplace(n, std::make_pair(b, e));
 				b = e;
 			}
+			boneTags = bones;
 			size_t g = 0;
 			while ((g = text.find("<constraint-group>", g)) != std::string::npos) {
 				size_t ge = text.find("</constraint-group>", g);
@@ -511,6 +592,8 @@ namespace xmledit
 			version = ++parsed;
 			slots.clear();
 			blocks.clear();
+			tapers.clear();
+			taperMultipliers.clear();
 			static const char* kBlocks[] = { "bone-default", "bone", "generic-constraint-default", "per-vertex-shape", "per-triangle-shape" };
 			auto isBlock = [](const std::string& n) { for (auto* b : kBlocks) if (n == b) return true; return false; };
 			auto isNumber = [](const std::string& s, size_t a, size_t e) {
@@ -566,6 +649,17 @@ namespace xmledit
 					continue;
 				}
 
+				// The margin taper's own multipliers: not values to edit (the shape's margin slider writes them afresh).
+				size_t tat, tlen;
+				if (name == "margin-multiplier" && !selfClosing && attr(i, end, "smp-taper", tat, tlen)) {
+					const size_t close = text.find("</margin-multiplier>", end);
+					if (close != std::string::npos) {
+						taperMultipliers.push_back({ i, close + strlen("</margin-multiplier>") });
+						i = close + strlen("</margin-multiplier>");
+						continue;
+					}
+				}
+
 				// (Impact sounds' numbers are the Impact sounds section's: see SoundBone.)
 				if (blockDepth >= 0 && name != "weight-threshold" && name.rfind("impact-", 0) != 0) {
 					std::string label;
@@ -597,6 +691,19 @@ namespace xmledit
 						}
 					}
 					if (!f.slots.empty()) blocks.back().fields.push_back(f);
+					// A cloth shape's margin (its own, not a nested shape's): tapered down its chains when raised.
+					const std::string kVertexShape = "per-vertex-shape ";
+					if (label == "margin" && f.slots.size() == 1 && blocks.back().label.compare(0, kVertexShape.size(), kVertexShape) == 0) {
+						Taper t;
+						t.shape = blocks.back().label.substr(kVertexShape.size());
+						t.slot = f.slots[0];
+						t.fileMargin = slots[t.slot].value;
+						t.start = i;
+						t.end = text.find("</margin>", end) + strlen("</margin>");
+						size_t at, len;
+						if (attr(i, end, "smp-margin", at, len)) slots[t.slot].value = slots[t.slot].original = (float)atof(text.substr(at, len).c_str());
+						tapers.push_back(t);
+					}
 				}
 				if (!selfClosing) stack.push_back(name);
 				i = end + 1;

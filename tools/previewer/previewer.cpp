@@ -594,6 +594,20 @@ static void BuildSystem()
 		if (text != gXml.text || xml != gXmlPath) { gXml.Parse(text); gXmlPath = xml; }
 	} else { gXml = xmledit::Doc(); gXmlPath.clear(); }
 	scene::gReadFile = [](const char*) { return gXml.Compose(); };
+	// The margin taper's chain bones: those the cloth shape's vertices are weighted to.
+	xmledit::gShapeHasBone = [](const std::string& shape, const std::string& bone) {
+		for (auto& s : gItem.shapes) {
+			const char* n = s.info.geometry->m_name;
+			if (!n || _stricmp(n, shape.c_str()) != 0 || !s.info.geometry->skinInstance) continue;
+			for (auto& v : s.weights)
+				for (auto& [slot, w] : v) {
+					auto* node = s.info.geometry->skinInstance->bones[slot];
+					if (w > 0 && node && node->m_name && _stricmp(node->m_name, bone.c_str()) == 0) return true;
+				}
+			return false;
+		}
+		return true;   // a shape the NIF does not have: every bone
+	};
 	if (xml.empty()) {
 		AddLog(4, "physics file '" + gItem.xmlNamed + "' not found in any Data folder or next to the NIF");
 		return;
@@ -1805,7 +1819,7 @@ static float HeatWeight(const ShapeDraw& s, int v)
 	float w = 0;
 	for (auto& [slot, wt] : s.weights[v]) {
 		const char* n = SkinBoneName(s, slot);
-		if (n && _stricmp(n, gS.heatBone.c_str()) == 0) w += wt;
+		if (n && (_stricmp(n, gS.heatBone.c_str()) == 0 || (gS.heatBone == "SMP*" && _strnicmp(n, "SMP ", 4) == 0))) w += wt;   // "SMP*" (--heat, testing): every SMP bone
 	}
 	return w;
 }
@@ -2720,6 +2734,9 @@ static void Panels(float fps)
 							for (int s : f.slots) { ImGui::PushID(s); changedNow |= ImGui::SliderFloat(f.label.c_str(), &gXml.slots[s].value, lo, hi, "%.3g"); ImGui::PopID(); }
 						}
 						bool released = ImGui::IsItemDeactivatedAfterEdit();
+						if (f.label == "margin" && block.label.rfind("per-vertex-shape ", 0) == 0)
+							Help("Raised: the chains' lower bones are pushed out first, the top least (each chain bone gets a margin-multiplier). "
+							     "Toward the slider's end every chain bone gets the whole margin.");
 						{
 							std::string was;
 							for (int s : f.slots) { char t[32]; snprintf(t, sizeof t, "%s%g", was.empty() ? "" : " ", gXml.slots[s].original); was += t; }
@@ -3180,6 +3197,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int)
 		else if (a == "--sneak") gAnim.sneak = true;
 		else if (a == "--noground") gS.ground = false;
 		else if (a == "--nocollisions") gS.collisions = false;
+		else if (a == "--nophysics") gS.physics = false;   // testing: Simulate unticked (the item as modelled, animated)
 		else if (a == "--collide-once") gS.collideOncePerFrame = true;
 		else if (a == "--iterations") gS.solverIterations = atoi(next().c_str());
 		else if (a == "--threads") gS.collisionThreads = atoi(next().c_str());

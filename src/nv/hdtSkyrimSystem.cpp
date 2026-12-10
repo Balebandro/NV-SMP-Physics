@@ -538,12 +538,32 @@ namespace hdt
 		// A slot the game bound: its node carries the name the item lists for it. (An unbound slot
 		// points at the skeleton root, whatever that is called.) Only a skeleton bone's: an item bone's slot can still hold
 		// the item NIF's own node of that name, left where the file had it (a hair rigged with its bones listed first).
-		for (uint32_t s = 0; s < data->boneCount && reference < 0; ++s) {
+		auto boundSkeletonSlot = [&](uint32_t s) {
 			auto* b = skin->bones[s];
 			const std::string slotName = skinSlotName(use.geometry, s);
-			if (b && b->m_name && s != use.slot && _stricmp(b->m_name, slotName.c_str()) == 0 && !isItemBone(slotName))
-				reference = (int)s;
+			return b && b->m_name && s != use.slot && _stricmp(b->m_name, slotName.c_str()) == 0 && !isItemBone(slotName) &&
+			       !m_createdNodes.count(Lower(slotName));   // not another bone made here (it would carry this one)
+		};
+		// No parent listed (a list writes none for a skeleton bone, and this skeleton lacks it): carried on the bound skeleton
+		// bone it shares the most vertex weight with (2026-12-09: a thigh's jiggle bones listed so went on the skin's first
+		// bound bone, a calf, and dragged a coat and the trousers with the leg).
+		if (reference < 0 && use.parent.empty()) {
+			std::vector<std::vector<std::pair<int, float>>> weights;   // from the partitions: the game drops NiSkinData's lists
+			if (CollectWeights(use.geometry, weights)) {
+				std::vector<float> shared(data->boneCount, 0.0f);
+				for (auto& v : weights) {
+					float mine = 0;
+					for (auto& [b, w] : v) if (b == (int)use.slot) mine += w;
+					if (mine > 0)
+						for (auto& [b, w] : v) if (b >= 0 && b < (int)data->boneCount) shared[b] += mine * w;
+				}
+				float best = 0;
+				for (uint32_t s = 0; s < data->boneCount; ++s)
+					if (shared[s] > best && boundSkeletonSlot(s)) { best = shared[s]; reference = (int)s; }
+			}
 		}
+		for (uint32_t s = 0; s < data->boneCount && reference < 0; ++s)
+			if (boundSkeletonSlot(s)) reference = (int)s;
 		if (reference < 0) {
 			logger::warn("Bone {}: no bound bone in its skin to place it from, skipped", name.c_str());
 			return nullptr;
