@@ -366,7 +366,11 @@ struct SkinPartition {
 		Writer w; w.u32((uint32_t)parts.size());
 		for (auto& p : parts) {
 			uint16_t nv = (uint16_t)p.vertexMap.size();
-			w.u16(nv); w.u16((uint16_t)p.triangles.size()); w.u16((uint16_t)p.bones.size()); w.u16((uint16_t)p.strips.size()); w.u16(p.numWeightsPerVertex);
+			// The triangle count also for strips (each strip of n indices is n - 2 triangles): 0 there and the
+			// game draws nothing of the partition (2026-12-08, a stripped partition written back).
+			size_t nt = p.triangles.size();
+			if (!p.strips.empty()) { nt = 0; for (auto& s : p.strips) nt += s.size() >= 2 ? s.size() - 2 : 0; }
+			w.u16(nv); w.u16((uint16_t)nt); w.u16((uint16_t)p.bones.size()); w.u16((uint16_t)p.strips.size()); w.u16(p.numWeightsPerVertex);
 			for (auto x : p.bones) w.u16(x);
 			w.u8(1); for (auto x : p.vertexMap) w.u16(x);
 			w.u8(1); for (auto x : p.weights) w.f32(x);
