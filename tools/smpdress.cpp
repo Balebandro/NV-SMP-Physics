@@ -100,6 +100,36 @@ static void normalizeTop4(Weights& w)
 	for (auto& i : w) i.w /= t;
 }
 
+// A vertex's chain part (links) and the mesh's own part (body), each already scaled to its share, in the 4 bones a vertex
+// can have: the strongest stay, at least one of each part, and each part is scaled back to its own share. (2026-12-15:
+// scaled together, the chain's pull jumped from vertex to vertex by how many bones each had lost.)
+static void fitParts(const Weights& links, const Weights& body, Weights& out)
+{
+	auto gather = [](const Weights& in, float& share) {
+		std::map<int, float> acc;
+		for (auto& i : in) acc[i.bone] += i.w;
+		Weights w;
+		share = 0;
+		for (auto& kv : acc) if (kv.second > 1e-4f) { w.push_back({ kv.first, kv.second }); share += kv.second; }
+		std::stable_sort(w.begin(), w.end(), [](const Influence& a, const Influence& b) { return a.w > b.w; });
+		return w;
+	};
+	float ls, bs;
+	Weights l = gather(links, ls), b = gather(body, bs);
+	while (l.size() + b.size() > 4) {
+		if (b.size() > 1 && (l.size() < 2 || b.back().w <= l.back().w)) b.pop_back();
+		else l.pop_back();
+	}
+	out.clear();
+	auto give = [&](const Weights& w, float share) {
+		float t = 0;
+		for (auto& i : w) t += i.w;
+		for (auto& i : w) out.push_back({ i.bone, i.w / t * share / (ls + bs) });
+	};
+	give(l, ls);
+	give(b, bs);
+}
+
 static std::string strName(const File& f, int block)
 {
 	Reader r(f.blocks[block].data(), f.blocks[block].size());
@@ -1075,21 +1105,16 @@ static JobResult runJob(File& f, AVObject& root, const Job& job, const std::stri
 				float u = std::clamp(pc.points.empty() ? project(pos[v]) / std::max(step, 1e-6f) : projectBones(pos[v]), 0.0f, (float)n);
 				int k0 = std::min((int)u, n - 1);
 				float fk = u - k0, s = std::clamp(strength[v], 0.0f, 1.0f);
-				Weights out;
+				Weights links, body;
 				auto add = [&](int k, float w) {
 					if (w <= 0) return;
-					if (k == 0) { for (auto& i : orig[spotRep[v]]) out.push_back({ i.bone, i.w * w }); }
-					else out.push_back({ slots[k], w });
+					if (k == 0) { for (auto& i : orig[spotRep[v]]) body.push_back({ i.bone, i.w * w }); }
+					else links.push_back({ slots[k], w });
 				};
 				add(k0, (1 - fk) * s);
 				add(k0 + 1, fk * s);
-				for (auto& i : orig[spotRep[v]]) {
-					bool merged = false;
-					for (auto& m : out) if (m.bone == i.bone) { m.w += i.w * (1 - s); merged = true; }
-					if (!merged && 1 - s > 0) out.push_back({ i.bone, i.w * (1 - s) });
-				}
-				normalizeTop4(out);
-				neww[v] = out;
+				for (auto& i : orig[spotRep[v]]) body.push_back({ i.bone, i.w * (1 - s) });
+				fitParts(links, body, neww[v]);
 				moved++;
 			}
 			printf("  painted chain %zu: hangs from %s, %d links of %.1f units, %d vertices (stiffness %.2f, weight %.2f)\n",
