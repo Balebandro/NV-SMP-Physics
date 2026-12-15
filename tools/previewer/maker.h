@@ -1365,15 +1365,16 @@ namespace maker
 		// (as before 2026-12-15) and together; then the brush over that line.
 		{
 			const std::vector<PaintChain> chains = gM.chains;
+			const std::string shape = chains[0].shape;   // not c: Undo replaced the chains
 			std::vector<int> line;
 			const auto& nb = Neighbours(s);
 			float p, q;
 			for (int v = 0; v < (int)nb.size(); v++) {
-				const int h = HolderAt(c.shape, v, p);
-				if (h >= 0) for (int w : nb[v]) if (const int o = HolderAt(c.shape, w, q); o >= 0 && o != h) { line.push_back(v); break; }
+				const int h = HolderAt(shape, v, p);
+				if (h >= 0) for (int w : nb[v]) if (const int o = HolderAt(shape, w, q); o >= 0 && o != h) { line.push_back(v); break; }
 			}
-			auto mean = [&]() { float sum = 0, low = 1; for (int v : line) { HolderAt(c.shape, v, p); sum += p; low = std::min(low, p); } char b[80]; snprintf(b, sizeof b, "%.3f (lowest %.3f)", line.empty() ? 0.0f : sum / line.size(), low); return std::string(b); };
-			auto held = [&]() { std::vector<int> h(nb.size()); for (int v = 0; v < (int)nb.size(); v++) h[v] = HolderAt(c.shape, v, p); return h; };
+			auto mean = [&]() { float sum = 0, low = 1; for (int v : line) { HolderAt(shape, v, p); sum += p; low = std::min(low, p); } char b[80]; snprintf(b, sizeof b, "%.3f (lowest %.3f)", line.empty() ? 0.0f : sum / line.size(), low); return std::string(b); };
+			auto held = [&]() { std::vector<int> h(nb.size()); for (int v = 0; v < (int)nb.size(); v++) h[v] = HolderAt(shape, v, p); return h; };
 			auto moved = [&](const std::vector<int>& a) { const std::vector<int> b = held(); int n = 0; for (size_t v = 0; v < a.size(); v++) n += a[v] >= 0 && a[v] != b[v]; return std::to_string(n); };
 			const std::vector<int> was = held();
 			std::string text = std::to_string(line.size()) + " vertices between chains, paint " + mean();
@@ -1382,13 +1383,13 @@ namespace maker
 			gM.chains = alone;
 			text += "; smoothed x3 alone " + mean() + ", " + moved(was) + " changed chain";
 			gM.chains = chains;
-			for (int i = 0; i < 3; i++) for (auto& a : gM.chains) if (a.shape == chains[0].shape) SmoothChain(a, s);
+			for (int i = 0; i < 3; i++) for (auto& a : gM.chains) if (a.shape == shape) SmoothChain(a, s);
 			text += "; together " + mean() + ", " + moved(was) + " changed chain";
 			gM.chains = alone;
 			const float strength = gM.strength;
 			gM.strength = 1;
 			const std::vector<int> before = held();
-			for (int v : line) ClearBrush(chains[0].shape, s, VertexAt(s, v));
+			for (int v : line) ClearBrush(shape, s, VertexAt(s, v));
 			text += "; cleared " + mean() + ", " + moved(before) + " changed chain";
 			gM.strength = strength;
 			gM.chains = chains;
