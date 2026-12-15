@@ -1768,7 +1768,25 @@ int main(int argc, char** argv)
 		line("\t     on the body and do not collide (threshold 1), or the contacts would shove them out into a lump. Rigid");
 		line("\t     pieces on rope ends knock against each other through their bones' boxes (above), not here. -->");
 		for (auto& r : results) {
-			if (mergedNames.count("per-vertex-shape|" + r.shape)) { printf("note: %s collides in the merged XML already: its entry kept, none added\n", r.shape.c_str()); continue; }
+			if (mergedNames.count("per-vertex-shape|" + r.shape)) {
+				// Kept, with the new chains' anchors and first links kept out of it as below (a threshold it has is left).
+				std::smatch m;
+				std::regex_search(mergedShapes, m, std::regex("<per-vertex-shape\\b[^>]*\\bname\\s*=\\s*\"" + std::regex_replace(r.shape, std::regex("[^A-Za-z0-9_ ]"), "\\$&") + "\"[^>]*>"));
+				int added = 0;
+				if (!m.empty()) {
+					size_t gt = m.position(0) + m.length(0) - 1;
+					if (mergedShapes[gt - 1] == '/') mergedShapes.replace(gt - 1, 2, ">\n\t</per-vertex-shape>"), --gt;
+					const size_t end = mergedShapes.find("</per-vertex-shape>", gt);
+					const std::string body = mergedShapes.substr(gt, end - gt);
+					std::string extra;
+					for (auto& b : r.topBones)
+						if (body.find("bone=\"" + xmlEscape(b) + "\"") == std::string::npos) { extra += "\t\t<weight-threshold bone=\"" + xmlEscape(b) + "\">1</weight-threshold>\n"; ++added; }
+					const size_t lineStart = mergedShapes.rfind('\n', end) + 1;
+					mergedShapes.insert(lineStart > gt ? lineStart : end, extra);   // an entry on one line: before its closing tag
+				}
+				printf("note: %s collides in the merged XML already: its entry kept, %d of the new chains' top bones excluded in it\n", r.shape.c_str(), added);
+				continue;
+			}
 			line("\t<per-vertex-shape name=\"" + xmlEscape(r.shape) + "\">");
 			line("\t\t<margin>" + fmtNum(clothMargin) + "</margin>");
 			line("\t\t<tag>cloth</tag>");
