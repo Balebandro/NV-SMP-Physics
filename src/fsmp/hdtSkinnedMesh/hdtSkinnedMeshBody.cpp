@@ -230,12 +230,14 @@ namespace hdt
 		for (int i = 0; i < m_vertices.size(); ++i) {
 			if (flags[i]) {
 				m_vertices[numUsed] = m_vertices[i];
+				if (m_coverMargin.size() == m_vertices.size()) m_coverMargin[numUsed] = m_coverMargin[i];
 				m_vpos[numUsed] = m_vpos[i];
 				map[i] = numUsed++;
 			}
 		}
 		delete[] flags;
 		m_shape->remapVertices(map.data());
+		if (m_coverMargin.size() == m_vertices.size()) m_coverMargin.resize(numUsed);
 		m_vertices.resize(numUsed);
 		m_vpos.resize(numUsed);
 

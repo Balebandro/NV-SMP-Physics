@@ -160,6 +160,19 @@ namespace hdt
 
 		std::vector<DeferredBuild> m_deferredBuilds;
 
+		// New Vegas: the "SMP Proxy:X" meshes of the triangle shapes, for coverWithProxies.
+		struct ProxyMesh
+		{
+			SkinnedMeshBody* body;
+			PerTriangleShape* shape;
+			RE::NiGeometry* proxy;
+			std::string name;
+			int vertexStart;
+			std::vector<std::array<int, 3>> triangles;   // its own vertex indices (the shape's colliders come at finishBuild)
+		};
+		std::vector<ProxyMesh> m_proxyMeshes;
+		void coverWithProxies();   // each proxy moved out where it lies inside the mesh it stands for
+
 		struct BoneTemplate : public btRigidBody::btRigidBodyConstructionInfo
 		{
 			static btEmptyShape emptyShape[1];

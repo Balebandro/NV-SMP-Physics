@@ -725,6 +725,7 @@ namespace hdt
 			}
 		} catch (const std::string& err) {
 			logger::error("xml parse error - {}", err.c_str());
+			m_proxyMeshes.clear();
 			m_deferredBuilds.clear();
 			m_mesh = nullptr;   // gives its skin slots back first
 			return bindOnlySystem(skeleton, model);
@@ -732,10 +733,13 @@ namespace hdt
 
 		if (m_reader->GetErrorCode() != Xml::ErrorCode::None) {
 			logger::error("xml parse error - {}", m_reader->GetErrorMessage());
+			m_proxyMeshes.clear();
 			m_deferredBuilds.clear();
 			m_mesh = nullptr;
 			return bindOnlySystem(skeleton, model);
 		}
+
+		coverWithProxies();   // before the bodies are finished: on the vertices as read
 
 		for (const auto& db : m_deferredBuilds) {
 			if (db.vertexShape)
@@ -782,6 +786,200 @@ namespace hdt
 		return m_mesh->valid() ? m_mesh : nullptr;
 	}
 
+	// A triangle shape's edges, its vertices joined by place: of those exactly two faces share, the part wound against each
+	// other (flipped), and of all, the part only one face has (open). Both small for a solid.
+	static void EdgeShares(const std::vector<btVector3>& pos, const std::vector<std::array<int, 3>>& tris, float& flippedShare, float& openShare)
+	{
+		std::map<std::tuple<int, int, int>, int> spot;
+		std::vector<int> id(pos.size());
+		for (size_t i = 0; i < id.size(); ++i) {
+			const btVector3& p = pos[i];
+			id[i] = spot.emplace(std::make_tuple((int)std::lround(p.x() * 1000), (int)std::lround(p.y() * 1000), (int)std::lround(p.z() * 1000)), (int)i).first->second;
+		}
+		std::map<std::pair<int, int>, std::pair<int, int>> edges;   // (low, high) -> (times low->high, times high->low)
+		for (auto& t : tris) {
+			const int v[3] = { id[t[0]], id[t[1]], id[t[2]] };
+			for (int k = 0; k < 3; ++k) {
+				const int a = v[k], b = v[(k + 1) % 3];
+				if (a == b) continue;
+				auto& e = edges[{ std::min(a, b), std::max(a, b) }];
+				(a < b ? e.first : e.second)++;
+			}
+		}
+		int shared = 0, flipped = 0, open = 0;
+		for (auto& [k, e] : edges) {
+			const int n = e.first + e.second;
+			if (n == 1) ++open;
+			else if (n == 2) { ++shared; if (e.first == 2 || e.second == 2) ++flipped; }   // (an edge of 3 or more faces says nothing of winding)
+		}
+		flippedShare = shared ? (float)flipped / shared : 0.0f;
+		openShare = edges.empty() ? 0.0f : (float)open / edges.size();
+	}
+
+	// The closest point on a triangle to p (Ericson, Real-Time Collision Detection 5.1.5).
+	static btVector3 ClosestOnTriangle(const btVector3& p, const btVector3& a, const btVector3& b, const btVector3& c)
+	{
+		const btVector3 ab = b - a, ac = c - a, ap = p - a;
+		const btScalar d1 = ab.dot(ap), d2 = ac.dot(ap);
+		if (d1 <= 0 && d2 <= 0) return a;
+		const btVector3 bp = p - b;
+		const btScalar d3 = ab.dot(bp), d4 = ac.dot(bp);
+		if (d3 >= 0 && d4 <= d3) return b;
+		const btScalar vc = d1 * d4 - d3 * d2;
+		if (vc <= 0 && d1 >= 0 && d3 <= 0) return a + ab * (d1 / (d1 - d3));
+		const btVector3 cp = p - c;
+		const btScalar d5 = ab.dot(cp), d6 = ac.dot(cp);
+		if (d6 >= 0 && d5 <= d6) return c;
+		const btScalar vb = d5 * d2 - d1 * d6;
+		if (vb <= 0 && d2 >= 0 && d6 <= 0) return a + ac * (d2 / (d2 - d6));
+		const btScalar va = d3 * d6 - d5 * d4;
+		if (va <= 0 && (d4 - d3) >= 0 && (d5 - d6) >= 0) return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+		const btScalar den = 1.0f / (va + vb + vc);
+		return a + ab * (vb * den) + ac * (vc * den);
+	}
+
+	// New Vegas (2026-12-12 user: cloth must never clip into its proxy collision, for every item): a proxy ("SMP Proxy:X", made
+	// by smpdress or the previewer) is a simplified copy of the mesh X it stands for, so in places it lies inside X, and cloth
+	// resting on the proxy shows X through it (previewer, --clipmesh: up to 3.5 units on a Ranger coat's legs, 5.6 on a poncho's
+	// armor; most of the poncho's clipping). Once per build, in the pose of the moment (both meshes skinned to the same bones as
+	// the game skins them), each vertex of X in front of a proxy face says how far the cloth must keep off that face; the face's
+	// three vertices get it as extra margin (SkinnedMeshBody::m_coverMargin, less the shape's own margin), so every face keeps
+	// cloth off at least as far as X lies out of it. Margin, not the proxy moved out: the penetration depth stays measured from the
+	// real faces (moved out, cloth more than the depth behind the moved faces was no longer caught: a poncho's bottles sank into
+	// the armor). Proxies that are no solid (two-sided, see twoSidedForThinShapes: no inside), or whose mesh X is missing, are
+	// left alone. Only X's vertices within kBand of the proxy and in front of a face count; the extra margin is capped (kMaxCover).
+	void SkyrimSystemCreator::coverWithProxies()
+	{
+		constexpr float kBand = 8.0f, kMaxCover = 8.0f, kCell = 4.0f;
+		struct Aff
+		{
+			btVector3 c[4];
+			btVector3 apply(const btVector3& p) const { return c[0] * p.x() + c[1] * p.y() + c[2] * p.z() + c[3]; }
+		};
+		auto affOf = [](const RE::NiTransform& t) {
+			Aff a;
+			const RE::NiPoint3 o = t * RE::NiPoint3{ 0, 0, 0 };
+			a.c[0] = convertNi(t * RE::NiPoint3{ 1, 0, 0 } - o);
+			a.c[1] = convertNi(t * RE::NiPoint3{ 0, 1, 0 } - o);
+			a.c[2] = convertNi(t * RE::NiPoint3{ 0, 0, 1 } - o);
+			a.c[3] = convertNi(o);
+			return a;
+		};
+		// Each vertex's skinning, as the game blends it (its bones' world * skin-to-bone, by weight); ok[v] false: no bone.
+		auto skinning = [&](RE::NiGeometry* g, std::vector<Aff>& mats, std::vector<char>& ok) {
+			auto* skin = g->skinInstance;
+			std::vector<std::vector<std::pair<int, float>>> weights;
+			if (!skin || !skin->skinData || !skin->bones || !g->data || !g->data->vertices || !CollectWeights(g, weights)) return false;
+			const uint32_t n = std::min(skin->skinData->boneCount, skin->boneCount);
+			std::vector<Aff> bone(n);
+			std::vector<char> has(n, 0);
+			for (uint32_t b = 0; b < n; ++b)
+				if (skin->bones[b]) { bone[b] = affOf(skin->bones[b]->world * skin->skinData->boneData[b].skinToBone); has[b] = 1; }
+			mats.resize(g->data->vertexCount);
+			ok.assign(g->data->vertexCount, 0);
+			for (int v = 0; v < (int)mats.size() && v < (int)weights.size(); ++v) {
+				Aff m;
+				for (auto& c : m.c) c.setZero();
+				float total = 0.0f;
+				for (auto& [s, w] : weights[v]) {
+					if (s < 0 || s >= (int)n || !has[s]) continue;
+					for (int k = 0; k < 4; ++k) m.c[k] += bone[s].c[k] * w;
+					total += w;
+				}
+				if (total <= 0.0f) continue;
+				for (auto& c : m.c) c /= total;
+				mats[v] = m;
+				ok[v] = 1;
+			}
+			return true;
+		};
+
+		for (auto& pm : m_proxyMeshes) {
+			PerTriangleShape* ts = pm.shape;
+			const float pen = ts->m_shapeProp.penetration;
+			if (std::fabs(pen) < FLT_EPSILON || pm.triangles.empty()) continue;
+			std::vector<btVector3> skinPos;
+			for (size_t i = pm.vertexStart; i < pm.body->m_vertices.size(); ++i) skinPos.push_back(pm.body->m_vertices[i].m_skinPos);
+			float flippedShare, openShare;
+			EdgeShares(skinPos, pm.triangles, flippedShare, openShare);
+			if (flippedShare >= 0.03f || openShare > 0.4f) continue;
+			auto* mesh = castNiGeometry(findObject(m_model, pm.name.c_str() + 10));
+			std::vector<Aff> pmats, mmats;
+			std::vector<char> pok, mok;
+			if (!mesh || !skinning(pm.proxy, pmats, pok) || !skinning(mesh, mmats, mok)) continue;
+
+			const int count = (int)pmats.size();
+			if (pm.vertexStart + count > (int)pm.body->m_vertices.size()) continue;
+			const float sign = pen < 0 ? -1.0f : 1.0f;
+			struct Face { btVector3 p[3], n; int t; };
+			std::vector<Face> faces;
+			std::unordered_map<int64_t, std::vector<int>> grid;
+			auto key = [](int64_t x, int64_t y, int64_t z) { return x * 73856093LL ^ y * 19349663LL ^ z * 83492791LL; };
+			for (int ti = 0; ti < (int)pm.triangles.size(); ++ti) {
+				const auto& t = pm.triangles[ti];
+				if (t[0] < 0 || t[0] >= count || t[1] < 0 || t[1] >= count || t[2] < 0 || t[2] >= count || !pok[t[0]] || !pok[t[1]] || !pok[t[2]]) continue;
+				Face f;
+				for (int k = 0; k < 3; ++k) f.p[k] = pmats[t[k]].apply(pm.body->m_vertices[pm.vertexStart + t[k]].m_skinPos);
+				const btVector3 n = (f.p[1] - f.p[0]).cross(f.p[2] - f.p[0]) * sign;
+				if (n.length2() < 1e-12f) continue;
+				f.n = n.normalized();
+				f.t = ti;
+				btVector3 lo = f.p[0], hi = f.p[0];
+				for (int k = 1; k < 3; ++k) { lo.setMin(f.p[k]); hi.setMax(f.p[k]); }
+				const int fi = (int)faces.size();
+				faces.push_back(f);
+				for (int64_t x = (int64_t)std::floor((lo.x() - kBand) / kCell); x <= (int64_t)std::floor((hi.x() + kBand) / kCell); ++x)
+					for (int64_t y = (int64_t)std::floor((lo.y() - kBand) / kCell); y <= (int64_t)std::floor((hi.y() + kBand) / kCell); ++y)
+						for (int64_t z = (int64_t)std::floor((lo.z() - kBand) / kCell); z <= (int64_t)std::floor((hi.z() + kBand) / kCell); ++z)
+							grid[key(x, y, z)].push_back(fi);
+			}
+			if (faces.empty()) continue;
+
+			// Each vertex of X: its nearest proxy face, and how far X lies in front of it there.
+			std::vector<float> cover(count, 0.0f);
+			const float own = ts->m_shapeProp.margin;
+			float farthest = 0.0f;
+			for (int j = 0; j < (int)mmats.size(); ++j) {
+				if (!mok[j]) continue;
+				const btVector3 p = mmats[j].apply(convertNi(mesh->data->vertices[j]));
+				auto it = grid.find(key((int64_t)std::floor(p.x() / kCell), (int64_t)std::floor(p.y() / kCell), (int64_t)std::floor(p.z() / kCell)));
+				if (it == grid.end()) continue;
+				float best = kBand;
+				const Face* nearest = nullptr;
+				btScalar side = 0;
+				for (int fi : it->second) {
+					const Face& f = faces[fi];
+					const btVector3 q = ClosestOnTriangle(p, f.p[0], f.p[1], f.p[2]);
+					const float d = (p - q).length();
+					if (d < best) { best = d; nearest = &f; side = (p - q).dot(f.n); }
+				}
+				if (!nearest || side <= own || side < 0.7f * best) continue;   // (beside an open edge, not in front of a face: no cover there)
+				const float extra = std::min((float)side - own, kMaxCover);
+				farthest = std::max(farthest, (float)side);
+				for (int k = 0; k < 3; ++k) {
+					float& c = cover[pm.triangles[nearest->t][k]];
+					c = std::max(c, extra);
+				}
+			}
+			// The same place (UV seams split vertices) gets the most any of its copies got, so neighbouring faces agree.
+			std::map<std::tuple<int, int, int>, float> atPlace;
+			auto placeOf = [&](int i) { const btVector3& s = pm.body->m_vertices[pm.vertexStart + i].m_skinPos; return std::make_tuple((int)std::lround(s.x() * 100), (int)std::lround(s.y() * 100), (int)std::lround(s.z() * 100)); };
+			for (int i = 0; i < count; ++i) { float& c = atPlace[placeOf(i)]; c = std::max(c, cover[i]); }
+			int covered = 0;
+			double sum = 0;
+			for (int i = 0; i < count; ++i) {
+				cover[i] = atPlace[placeOf(i)];
+				if (cover[i] > 0.0f) { ++covered; sum += cover[i]; }
+			}
+			if (!covered) continue;
+			if (pm.body->m_coverMargin.size() != pm.body->m_vertices.size()) pm.body->m_coverMargin.assign(pm.body->m_vertices.size(), 0.0f);
+			for (int i = 0; i < count; ++i) pm.body->m_coverMargin[pm.vertexStart + i] = cover[i];
+			logger::info("[SMP] {}: lies inside {} in places (up to {:.2f} under it): {} of its {} vertices keep cloth off farther ({:.2f} more on average)",
+				pm.name, pm.name.c_str() + 10, farthest, covered, count, sum / covered);
+		}
+		m_proxyMeshes.clear();
+	}
+
 	// New Vegas (2026-11-28 user: a Ranger coat shook 7 times as much standing still once its holster collided): per-triangle
 	// collision is one-sided, made for the outside of a solid: a vertex behind a face (within the penetration depth) is pushed
 	// out of its front. A holster is thin straps and plates, a face each side, some flipped, many open edges: the coat beside a
@@ -795,29 +993,12 @@ namespace hdt
 			SkinnedMeshBody* body = bodyRef.get();
 			PerTriangleShape* ts = body && body->m_shape ? body->m_shape->asPerTriangleShape() : nullptr;
 			if (!ts || ts->m_colliders.empty() || std::fabs(ts->m_shapeProp.penetration) < FLT_EPSILON) continue;
-			std::map<std::tuple<int, int, int>, int> spot;
-			std::vector<int> id(body->m_vertices.size());
-			for (size_t i = 0; i < id.size(); ++i) {
-				const btVector3& p = body->m_vertices[i].m_skinPos;
-				id[i] = spot.emplace(std::make_tuple((int)std::lround(p.x() * 1000), (int)std::lround(p.y() * 1000), (int)std::lround(p.z() * 1000)), (int)i).first->second;
-			}
-			std::map<std::pair<int, int>, std::pair<int, int>> edges;   // (low, high) -> (times low->high, times high->low)
-			for (auto& c : ts->m_colliders) {
-				const int v[3] = { id[c.vertices[0]], id[c.vertices[1]], id[c.vertices[2]] };
-				for (int k = 0; k < 3; ++k) {
-					const int a = v[k], b = v[(k + 1) % 3];
-					if (a == b) continue;
-					auto& e = edges[{ std::min(a, b), std::max(a, b) }];
-					(a < b ? e.first : e.second)++;
-				}
-			}
-			int shared = 0, flipped = 0, open = 0;
-			for (auto& [k, e] : edges) {
-				const int n = e.first + e.second;
-				if (n == 1) ++open;
-				else if (n == 2) { ++shared; if (e.first == 2 || e.second == 2) ++flipped; }   // (an edge of 3 or more faces says nothing of winding)
-			}
-			const float flippedShare = shared ? (float)flipped / shared : 0.0f, openShare = edges.empty() ? 0.0f : (float)open / edges.size();
+			std::vector<btVector3> pos;
+			for (auto& v : body->m_vertices) pos.push_back(v.m_skinPos);
+			std::vector<std::array<int, 3>> tris;
+			for (auto& c : ts->m_colliders) tris.push_back({ (int)c.vertices[0], (int)c.vertices[1], (int)c.vertices[2] });
+			float flippedShare, openShare;
+			EdgeShares(pos, tris, flippedShare, openShare);
 			if (flippedShare >= 0.03f || openShare > 0.4f) {
 				logger::info("[SMP] {}: no solid ({:.0f}% of its shared edges flipped, {:.0f}% of its edges open): collides two-sided (penetration {} -> 0)",
 					body->m_name.c_str(), flippedShare * 100, openShare * 100, ts->m_shapeProp.penetration);
@@ -2156,6 +2337,7 @@ namespace hdt
 			return nullptr;
 
 		auto shape = RE::make_smart<PerTriangleShape>(body.get());
+		std::vector<ProxyMesh> proxies;   // kept only if the shape is (coverWithProxies)
 
 		for (auto entry : vertexOffsetMap) {
 			auto* g = castNiGeometry(findObject(m_model, entry.first.c_str()));
@@ -2175,6 +2357,8 @@ namespace hdt
 				}
 				for (auto& t : triangles)
 					shape->addTriangle(t[0] + entry.second, t[1] + entry.second, t[2] + entry.second);
+				if (_strnicmp(entry.first.c_str(), "SMP Proxy:", 10) == 0)
+					proxies.push_back({ body.get(), shape.get(), g, entry.first, entry.second, triangles });
 			} else {
 				logger::warn("Shape {} has no skin data, skipped", entry.first.c_str());
 				return nullptr;
@@ -2241,6 +2425,7 @@ namespace hdt
 		}
 
 		m_deferredBuilds.push_back({ body.get(), nullptr });
+		m_proxyMeshes.insert(m_proxyMeshes.end(), proxies.begin(), proxies.end());
 
 		return body;
 	}

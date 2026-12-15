@@ -89,6 +89,9 @@ namespace hdt
 
 		std::vector<Vertex> m_vertices;
 		std::vector<VertexPos> m_vpos;
+		// New Vegas: per vertex, margin added to a triangle shape's own where its proxy lies inside the mesh it stands for
+		// (SkyrimSystemCreator::coverWithProxies; empty: none).
+		std::vector<float> m_coverMargin;
 		// New Vegas: the positions of the collision pass before (m_vposPass - 1 or earlier: m_vposPrevPass says which), so a
 		// triangle shape can tell a vertex it moved through (see CollisionChecker<PerTriangleShape>). 0: none yet.
 		std::vector<VertexPos> m_vposPrev;

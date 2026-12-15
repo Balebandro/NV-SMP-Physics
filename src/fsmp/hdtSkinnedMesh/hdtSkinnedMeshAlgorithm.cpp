@@ -31,6 +31,7 @@ namespace hdt
 				insideFlags = a->startsInside(b);
 				auto* ba = a->m_owner;
 				auto* bb = b->m_owner;
+				if (!bb->m_coverMargin.empty()) cover1 = bb->m_coverMargin.data();
 				++g_tempAllPairs;
 				static const bool noCross = std::getenv("NVSMP_NOCROSS") != nullptr;   // TEMP A/B test switch
 				if (!noCross && ba->m_vposPrevPass && ba->m_vposPrevPass == bb->m_vposPrevPass && ba->m_vposPass == bb->m_vposPass &&
@@ -44,6 +45,7 @@ namespace hdt
 
 		VertexPos* v0;
 		const uint8_t* insideFlags = nullptr;   // New Vegas: the vertices modelled inside the triangle shape (PerVertexShape::m_startsInside)
+		const float* cover1 = nullptr;          // New Vegas: the triangle shape's per-vertex cover margin (SkinnedMeshBody::m_coverMargin)
 		const VertexPos* prev0 = nullptr;       // New Vegas: both bodies' positions at the same earlier pass, when there are (crossings)
 		const VertexPos* prev1 = nullptr;
 		VertexPos* v1;
@@ -186,6 +188,8 @@ namespace hdt
 			auto margin = (p0.marginMultiplier() + p1.marginMultiplier() + p2.marginMultiplier()) * (1.0f / 3.0f);
 			auto penetration = this->sp1->penetration * margin;
 			margin *= this->sp1->margin;
+			if (this->cover1)   // New Vegas: where a proxy lies inside the mesh it stands for, cloth is kept off it as far (not the penetration depth)
+				margin += (this->cover1[b->vertices[0]] + this->cover1[b->vertices[1]] + this->cover1[b->vertices[2]]) * (1.0f / 3.0f);
 			if (penetration > -FLT_EPSILON && penetration < FLT_EPSILON) {
 				penetration = 0;
 			}

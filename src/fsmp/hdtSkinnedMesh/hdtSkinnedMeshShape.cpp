@@ -131,7 +131,7 @@ namespace hdt
 			auto aabbMax = _mm_max_ps(_mm_max_ps(p0, p1), p2);
 			auto prenetration = _mm_set_ss(m_shapeProp.penetration);
 			prenetration = _mm_andnot_ps(_mm_set_ss(-0.0f), prenetration);  // abs
-			margin4 = _mm_max_ss(_mm_set_ss(margin4.m128_f32[3] * m_shapeProp.margin / 3), prenetration);
+			margin4 = _mm_max_ss(_mm_set_ss(margin4.m128_f32[3] * m_shapeProp.margin / 3 + (m_owner->m_coverMargin.empty() ? 0.0f : (m_owner->m_coverMargin[c->vertices[0]] + m_owner->m_coverMargin[c->vertices[1]] + m_owner->m_coverMargin[c->vertices[2]]) / 3)), prenetration);   // New Vegas: + cover margin
 			margin4 = _mm_shuffle_ps(margin4, margin4, 0);
 			aabbMin = aabbMin - margin4;
 			aabbMax = aabbMax + margin4;
