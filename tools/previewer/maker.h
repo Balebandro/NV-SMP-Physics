@@ -75,7 +75,7 @@ namespace maker
 		// painting
 		bool paintTab = true, paintOn = true;
 		bool nifPose = true;                // painting shows the NIF's own pose, not the animation's frame
-		int tool = 0;                       // 0 new chain, 1 add to the selected one, 2 erase from it, 3 smooth it, 4 mask, 5 unmask
+		int tool = 0;                       // 0 new chain, 1 add to the selected one, 2 erase from it, 3 smooth it, 4 mask, 5 unmask, 6 move points, 7 clear body weights
 		std::map<std::string, std::set<int>> masks;   // per shape, the vertices no brush, smoothing or grow / fade changes
 		std::string maskShape;              // the shape a mask stroke is on
 		float radius = 6, strength = 1;
@@ -999,6 +999,19 @@ namespace maker
 
 	// The paint of a chain at a vertex (0 where it is not painted).
 	static float PaintAt(const PaintChain& c, int v) { auto it = c.paint.find(v); return it == c.paint.end() ? 0.0f : it->second; }
+	// The chain that holds a vertex in the build (the one that painted it hardest, as smpdress takes it), -1 for none;
+	// paint: how hard, the rest being left to the mesh's own bones. but: a chain left out.
+	static int HolderAt(const std::string& shape, int v, float& paint, const PaintChain* but = nullptr)
+	{
+		int holder = -1;
+		paint = 0;
+		for (int i = 0; i < (int)gM.chains.size(); i++) {
+			const PaintChain& c = gM.chains[i];
+			if (&c == but || c.shape != shape) continue;
+			if (float p = PaintAt(c, v); p > paint) { paint = p; holder = i; }
+		}
+		return holder;
+	}
 	// Each vertex's weight on the chain's point k as smpdress will build it: its paint, split between the two links it lies
 	// between (by where it projects onto the stroke, or onto the line through the bones once a point is moved).
 	static std::vector<float> PointWeights(const ShapeDraw& s, const PaintChain& c, int k)
@@ -1085,6 +1098,9 @@ namespace maker
 	}
 
 	// Smoothing: each vertex moves toward its neighbours' average (unpainted ones count as 0), by `f` (0..1) each.
+	// (2026-12-15: smoothing two chains side by side faded both along the line between them, and the mesh's own weights came
+	// through in a stripe) On a vertex the chain holds, a neighbour another chain holds counts by that chain's paint, up to
+	// the vertex's own: the paint does not fade toward it, nor does the chain spread over it.
 	// Each spot once (its vertices one, as Neighbours joins them: the first of them stands for it, by the strongest pull any
 	// of them got), and every vertex at it given the same paint (a seam or a double-sided back no longer comes apart).
 	static void SmoothVertices(PaintChain& c, const ShapeDraw& s, const std::vector<std::pair<int, float>>& verts)
@@ -1100,9 +1116,15 @@ namespace maker
 		std::vector<std::pair<int, float>> next;
 		for (auto& [v, f] : pull) {
 			if (nb[v].empty()) continue;
-			float sum = 0;
-			for (int w : nb[v]) sum += PaintAt(c, w);
+			float sum = 0, other = 0;
 			float p = PaintAt(c, v);
+			HolderAt(c.shape, v, other, &c);
+			const bool holds = p > 0 && p >= other;
+			for (int w : nb[v]) {
+				float q = PaintAt(c, w);
+				if (holds && q < p) { HolderAt(c.shape, w, other, &c); q = std::max(q, std::min(other, p)); }
+				sum += q;
+			}
 			next.push_back({ v, p + (sum / nb[v].size() - p) * f });
 		}
 		for (auto& [v, p] : next) {
@@ -1290,6 +1312,7 @@ namespace maker
 		AddLog(2, b);
 	}
 
+	static void ClearBrush(const std::string& shape, const ShapeDraw& s, V3 at);
 	// --weights-test (testing): on the first chain, smoothing three times, then growing and fading at point 2, each
 	// logged as painted vertices, total paint and the largest step between neighbours (smoothing lowers it).
 	static void WeightsTest()
@@ -1338,6 +1361,39 @@ namespace maker
 		for (auto& [v, p] : was) changed += PaintAt(gM.chains[0], v) != p;
 		AddLog(2, "weights test, masked grow: " + std::to_string(changed) + " masked vertices changed (0 expected), " + std::to_string(gM.chains[0].paint.size() - was.size()) + " unmasked taken in");
 		gM.masks.clear();
+		// Chains side by side: the paint lost along the line between them by smoothing them all three times, each on its own
+		// (as before 2026-12-15) and together; then the brush over that line.
+		{
+			const std::vector<PaintChain> chains = gM.chains;
+			std::vector<int> line;
+			const auto& nb = Neighbours(s);
+			float p, q;
+			for (int v = 0; v < (int)nb.size(); v++) {
+				const int h = HolderAt(c.shape, v, p);
+				if (h >= 0) for (int w : nb[v]) if (const int o = HolderAt(c.shape, w, q); o >= 0 && o != h) { line.push_back(v); break; }
+			}
+			auto mean = [&]() { float sum = 0, low = 1; for (int v : line) { HolderAt(c.shape, v, p); sum += p; low = std::min(low, p); } char b[80]; snprintf(b, sizeof b, "%.3f (lowest %.3f)", line.empty() ? 0.0f : sum / line.size(), low); return std::string(b); };
+			auto held = [&]() { std::vector<int> h(nb.size()); for (int v = 0; v < (int)nb.size(); v++) h[v] = HolderAt(c.shape, v, p); return h; };
+			auto moved = [&](const std::vector<int>& a) { const std::vector<int> b = held(); int n = 0; for (size_t v = 0; v < a.size(); v++) n += a[v] >= 0 && a[v] != b[v]; return std::to_string(n); };
+			const std::vector<int> was = held();
+			std::string text = std::to_string(line.size()) + " vertices between chains, paint " + mean();
+			std::vector<PaintChain> alone = chains;
+			for (auto& a : alone) { gM.chains = { a }; for (int i = 0; i < 3; i++) SmoothChain(gM.chains[0], s); a = gM.chains[0]; }
+			gM.chains = alone;
+			text += "; smoothed x3 alone " + mean() + ", " + moved(was) + " changed chain";
+			gM.chains = chains;
+			for (int i = 0; i < 3; i++) for (auto& a : gM.chains) if (a.shape == chains[0].shape) SmoothChain(a, s);
+			text += "; together " + mean() + ", " + moved(was) + " changed chain";
+			gM.chains = alone;
+			const float strength = gM.strength;
+			gM.strength = 1;
+			const std::vector<int> before = held();
+			for (int v : line) ClearBrush(chains[0].shape, s, VertexAt(s, v));
+			text += "; cleared " + mean() + ", " + moved(before) + " changed chain";
+			gM.strength = strength;
+			gM.chains = chains;
+			AddLog(2, "weights test, " + text);
+		}
 		// A moved point: point 2 two units along x in skin space; the planned bone follows, the paint file names it.
 		if (points.size() > 2) {
 			auto before2 = PlannedBones(s, gM.chains[0])[2];
@@ -1384,6 +1440,28 @@ namespace maker
 				SetPaint(c, v, std::max(PaintAt(c, v), f));
 		}
 		SyncTwins(c, s);
+	}
+
+	// Clear body weights: every vertex under the brush painted harder on the chain that holds it, whichever that is, so less
+	// of the mesh's own weights is left. One no chain holds goes to the chain holding the most of a vertex beside it.
+	static void ClearBrush(const std::string& shape, const ShapeDraw& s, V3 at)
+	{
+		const auto& nb = Neighbours(s);
+		const float r2 = gM.radius * gM.radius;
+		std::vector<std::tuple<int, int, float>> next;   // chain, vertex, paint
+		for (int v = 0; v < (int)s.verts.size(); v++) {
+			V3 d = VertexAt(s, v) - at;
+			float dd = Dot(d, d);
+			if (dd > r2) continue;
+			float f = 1 - dd / r2, p, most = 0;
+			f = f * f * (3 - 2 * f) * gM.strength;
+			int holder = HolderAt(shape, v, p);
+			if (holder < 0 && v < (int)nb.size())
+				for (int w : nb[v]) { float q; int h = HolderAt(shape, w, q); if (q > most) { most = q; holder = h; } }
+			if (holder >= 0 && f > p) next.push_back({ holder, v, f });
+		}
+		for (auto& [c, v, p] : next) SetPaint(gM.chains[c], v, p);
+		for (auto& c : gM.chains) if (c.shape == shape) SyncTwins(c, s);
 	}
 
 	// A point of the Move points group still there (its chain and point not deleted since).
@@ -1486,7 +1564,7 @@ namespace maker
 		V3 p, n;
 		if (!overUi && Raycast(eye, dir, only, shape, p, n, nearV)) { gM.hit = true; gM.hitPoint = p; gM.hitNormal = n; gM.hitShape = shape; }
 		// Ctrl+click with Mask / Unmask: the whole element under the mouse (see MaskElement), one undo step.
-		if (gM.tool >= 4 && forced < 0 && !gM.stroking && io.KeyCtrl && gM.hit && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+		if ((gM.tool == 4 || gM.tool == 5) && forced < 0 && !gM.stroking && io.KeyCtrl && gM.hit && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
 			const std::string name = gItem.shapes[shape].info.geometry->m_name ? gItem.shapes[shape].info.geometry->m_name : "";
 			PushUndo();
 			const int count = MaskElement(name, gItem.shapes[shape], nearV, gM.tool == 5);
@@ -1498,6 +1576,10 @@ namespace maker
 		if (!gM.stroking) {
 			if (!down || !clicked || !gM.hit) return;
 			std::string name = gItem.shapes[shape].info.geometry->m_name ? gItem.shapes[shape].info.geometry->m_name : "";
+			if (gM.tool == 7 && std::none_of(gM.chains.begin(), gM.chains.end(), [&](const PaintChain& c) { return c.shape == name; })) {
+				AddLog(3, "no chain on " + name + " to take over its weights: paint one first");
+				return;
+			}
 			if (gM.tool >= 4) {
 				PushUndo();
 				gM.maskShape = name;
@@ -1516,7 +1598,8 @@ namespace maker
 		}
 		if (gM.tool >= 4) {
 			int mi = ShapeIndex(gM.maskShape);
-			if (mi >= 0 && gM.hit) MaskBrush(gM.maskShape, gItem.shapes[mi], gM.hitPoint, gM.tool == 5);
+			if (mi >= 0 && gM.hit && gM.tool == 7) ClearBrush(gM.maskShape, gItem.shapes[mi], gM.hitPoint);
+			else if (mi >= 0 && gM.hit) MaskBrush(gM.maskShape, gItem.shapes[mi], gM.hitPoint, gM.tool == 5);
 			if (!down || mi < 0) gM.stroking = false;
 			return;
 		}
@@ -1568,7 +1651,9 @@ namespace maker
 		if (hovered) std::fill(r.begin(), r.end(), 0.95f), std::fill(g.begin(), g.end(), 0.95f), std::fill(b.begin(), b.end(), 0.95f);
 		// The selected chain's shape: its paint as a weights heat map (as the rig previewer's: dark blue none, blue little,
 		// yellow half, red all), masked vertices dark grey. Other shapes, or no chain selected: each chain in its colour.
-		const bool heat = gM.selected >= 0 && gM.selected < (int)gM.chains.size() && gM.chains[gM.selected].shape == name && !gM.chains[gM.selected].hidden;
+		// With Clear body weights: every chain's paint at once (2026-12-15), what is not red is left to the mesh's own bones.
+		const bool all = gM.tool == 7 && Painting() && std::any_of(gM.chains.begin(), gM.chains.end(), [&](const PaintChain& c) { return c.shape == name; });
+		const bool heat = all || gM.selected >= 0 && gM.selected < (int)gM.chains.size() && gM.chains[gM.selected].shape == name && !gM.chains[gM.selected].hidden;
 		if (heat) {
 			// With a point selected: that point's own weights (what moving it changes), redone every frame.
 			// (2026-11-14 user: the paint alone is all red where painted fully; "the preview should show the weight value of
@@ -1579,11 +1664,16 @@ namespace maker
 			// (2026-11-14) Several points picked (Move points, Ctrl+click) and the selected one among them: each picked point's
 			// own weights (every picked point on this shape, of any chain), each vertex its largest weight on any one of them
 			// (user: a sum turned neighbours all red; "the accurate representation of the points").
-			const PaintChain& c = gM.chains[gM.selected];
-			const bool one = gM.point >= 0 && gM.point <= c.links;
+			static const PaintChain none;
+			const PaintChain& c = all ? none : gM.chains[gM.selected];
+			const bool one = !all && gM.point >= 0 && gM.point <= c.links;
 			const bool several = one && gM.group.size() > 1 && InGroup(gM.selected, gM.point);
 			std::vector<float> pw;
-			if (several) {
+			if (all) {
+				pw.assign(s.verts.size(), 0.0f);
+				for (size_t v = 0; v < pw.size(); v++) HolderAt(name, (int)v, pw[v]);
+			}
+			else if (several) {
 				pw.assign(s.verts.size(), 0.0f);
 				for (auto& gp : gM.group) {
 					if (!GroupValid(gp) || gM.chains[gp.first].shape != name || gM.chains[gp.first].hidden) continue;
@@ -1681,7 +1771,8 @@ namespace maker
 			if (Dot(n, view) < 0) n = n * -1.0f;
 			V3 u = Norm(Cross(n, std::fabs(n.z) < 0.9f ? V3(0, 0, 1) : V3(1, 0, 0))), w = Cross(n, u);
 			D3DCOLOR ring = gM.tool == 2 ? D3DCOLOR_ARGB(255, 255, 90, 90) : gM.tool == 3 ? D3DCOLOR_ARGB(255, 80, 220, 255) :
-			                gM.tool == 4 ? D3DCOLOR_ARGB(255, 70, 110, 255) : gM.tool == 5 ? D3DCOLOR_ARGB(255, 190, 190, 190) : D3DCOLOR_ARGB(255, 255, 255, 255);
+			                gM.tool == 4 ? D3DCOLOR_ARGB(255, 70, 110, 255) : gM.tool == 5 ? D3DCOLOR_ARGB(255, 190, 190, 190) :
+			                gM.tool == 7 ? D3DCOLOR_ARGB(255, 120, 255, 120) : D3DCOLOR_ARGB(255, 255, 255, 255);
 			const int seg = 32;
 			for (int i = 0; i < seg; i++) {
 				float a0 = 6.2831853f * i / seg, a1 = 6.2831853f * (i + 1) / seg;
@@ -1710,7 +1801,8 @@ namespace maker
 		ImGui::RadioButton("New chain", &gM.tool, 0); ImGui::SameLine();
 		ImGui::RadioButton("Add to selected", &gM.tool, 1); ImGui::SameLine();
 		ImGui::RadioButton("Erase", &gM.tool, 2); ImGui::SameLine();
-		ImGui::RadioButton("Smooth", &gM.tool, 3);
+		ImGui::RadioButton("Smooth", &gM.tool, 3); ImGui::SameLine();
+		ImGui::RadioButton("Clear body weights", &gM.tool, 7);
 		ImGui::RadioButton("Mask", &gM.tool, 4); ImGui::SameLine();
 		ImGui::RadioButton("Unmask", &gM.tool, 5); ImGui::SameLine();
 		ImGui::RadioButton("Move points", &gM.tool, 6); ImGui::SameLine();
@@ -1730,7 +1822,7 @@ namespace maker
 		}
 		ImGui::EndDisabled();
 		Help("Mask: brush over vertices to protect them (dark blue): no brush, smoothing or grow / fade changes their paint. Unmask frees them. Ctrl+click with either: the whole element under the mouse (the connected piece of the mesh) at once. Invert: on the selected chain's shape (or the last one under the brush), masks what is free and frees what is masked, to work only on a part. Move points: drag a chain's point (its bone) to where it should be; the mesh stays, and builds weighted to the bones where they are (moved points show cyan). Ctrl+click points to pick several (yellow), then drag any of them: they all move together; a click on empty space lets them go.");
-		Help("New chain: each stroke is a new chain, laid along the stroke. Add: paints more of the mesh onto the selected chain (its bones stay). Erase: takes paint off the selected chain. Smooth: evens out the selected chain's paint under the brush (hard edges blend, spots fill in).");
+		Help("New chain: each stroke is a new chain, laid along the stroke. Add: paints more of the mesh onto the selected chain (its bones stay). Erase: takes paint off the selected chain. Smooth: evens out the selected chain's paint under the brush (hard edges blend, spots fill in), without fading it toward a chain beside it. Clear body weights: paints what is under the brush harder on whichever chain holds it, no chain selected, so the mesh's own weights (a calf's on a coat) no longer pull there; gaps beside a chain go to it. It shows every chain's paint at once: red follows the chains fully, anything else still partly follows the body. Brush strength 1 clears all of it.");
 		ImGui::BeginDisabled(gM.undo.empty());
 		if (ImGui::Button("Undo")) Undo();
 		ImGui::EndDisabled();
