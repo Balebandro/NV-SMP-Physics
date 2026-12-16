@@ -816,6 +816,33 @@ namespace nvsmp
 
 	static uint32_t HeadSlot(const std::string& list);
 
+	// Each partition of an SMP shape's skin drawn with its own bones. The game (BSBatchRenderer, 0xB99110) uploads a
+	// partition's bones only where its entry in the BSDismemberSkinInstance has "start new bone set" (bStateChange), and
+	// draws the others with the bones of the one before. smpdress up to 2026-12-15 gave each partition its own list but kept
+	// the source's flags, so a sleeve of such a NIF was drawn with the other arm's bones.
+	static void StartBoneSets(RE::NiAVObject* obj, int depth = 0)
+	{
+		if (!obj || depth > 64)
+			return;
+		if (auto* g = hdt::castNiGeometry(obj)) {
+			auto* skin = g->skinInstance;
+			if (!skin || !g->FindStringExtra("SMP Bones") || Game::At<uint32_t>(skin, 0x00) != 0x1069A84)   // BSDismemberSkinInstance::vftable
+				return;
+			struct Partition { uint8_t enabled, startBoneSet; uint16_t bodyPart; };
+			const uint32_t n = Game::At<uint32_t>(skin, 0x34);
+			auto* parts = Game::At<Partition*>(skin, 0x38);
+			int set = 0;
+			for (uint32_t i = 0; parts && i < n; ++i)
+				if (!parts[i].startBoneSet) { parts[i].startBoneSet = 1; ++set; }
+			if (set)
+				logger::info("[SMP] {}: {} of {} skin partitions set to start their own bone set", g->GetName(), set, n);
+			return;
+		}
+		if (auto* node = obj->AsNode())
+			for (uint16_t i = 0; i < node->ChildEnd(); ++i)
+				StartBoneSets(node->children[i], depth + 1);
+	}
+
 	// The game attaches an item over several frames (the model, then its skin re-pointed at the
 	// skeleton), so an item is built once it has been there kSettleFrames, and built again if the build
 	// found the item's own bones missing, up to kMaxBuilds times; the last try is kept as it is.
@@ -836,6 +863,7 @@ namespace nvsmp
 		if (item.ref && m_rules.count(item.ref))
 			creator.m_forceKinematic = [this, ref = item.ref](const char* bone) { return scriptKinematic(ref, bone); };
 		m_builtGround = gSettings.ground;
+		StartBoneSets(model);
 		logger::info("[SMP] building '{}' for {} on '{}' (try {})", file, model->GetName(), root->GetName(), item.builds);
 		// Race hair: its Bip01 Head slot on the skeleton's head. The game binds it by name and may take the hair NIF's own node
 		// of that name: the file's root bone in a hair rigged on its root (it lands on the head), but a bone deep in a whole

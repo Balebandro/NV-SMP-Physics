@@ -323,6 +323,7 @@ int main(int argc, char** argv)
 		printf(" )\n");
 		if (dism) {
 			SkinInstance::Part proto = si.parts.empty() ? SkinInstance::Part{ 257, 0 } : si.parts[0];
+			proto.flags |= 0x100;   // "start new bone set": else the game draws a partition with the bones of the one before it
 			si.parts.assign(np.parts.size(), proto);
 		}
 

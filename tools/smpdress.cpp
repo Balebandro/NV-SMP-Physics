@@ -1306,6 +1306,9 @@ static JobResult runJob(File& f, AVObject& root, const Job& job, const std::stri
 		np = buildPartition(neww, gd.triangles, sd.bones.size());
 		parts.assign(np.parts.size(), si.parts.empty() ? SkinInstance::Part{ 257, 0 } : si.parts[0]);
 	}
+	// "Start new bone set" on each: without it the game draws a partition with the bones of the one before it (its
+	// BSBatchRenderer, bStateChange). A source whose partitions share one bone list has it on the first only.
+	for (auto& p : parts) p.flags |= 0x100;
 	printf("  partitions: %zu (", np.parts.size());
 	for (size_t k = 0; k < np.parts.size(); k++) {
 		auto& p = np.parts[k];
